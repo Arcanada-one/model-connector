@@ -44,12 +44,14 @@ from __future__ import annotations
 
 import workflow_config
 import nest_bootstrap
+import base_canary
 import canary_evidence
 import environment_obligations
 import argparse
 import ast
 import atexit
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -314,6 +316,47 @@ def admission_verdict(verdicts: list[dict], exemptions: list[dict]) -> str:
     return "admitted_with_exemptions" if exemptions else "admitted"
 
 
+def unvouched_beside_a_decision(files: list[dict], verdicts: list[dict]) -> list[str]:
+    """Paths that a changed decision record would carry: changed files, other than decision records, without their own
+    verified row. Empty when no decision record changed.
+
+    A record's rows vouch for the record alone. Another changed file passes only if it has graph nodes and every one of
+    them has a `verified` row under its own entity; a missing row and any other verdict (an exempted not_measured one
+    included) do not. This does not depend on the empty-impact event, which `doc` and `receipt` kinds never raise."""
+    if not any(impact.is_decision_change(f) for f in files):
+        return []
+    verdict_of = {v["entity"]: v["verdict"] for v in verdicts}
+    return sorted(f["path"] for f in files if not impact.is_decision_change(f)
+                  and not (f.get("node_ids") and all(verdict_of.get(n) == "verified" for n in f["node_ids"])))
+
+
+def decision_keeps_refusal(q: dict, verdicts: list[dict], unvouched: list[str]) -> list[str]:
+    """Why a range with a changed decision record must end with exit 3, so that no stage route may waive its pause.
+
+    The DEC-AUP-0167 current-source route accepts producer exit 0, or exit 1 with a verified-plus-not_measured receipt;
+    it waives that pause. Without decision nodes the same range would not have reached it in these cases:
+    - a decision record's own row is not_measured (a deletion, an unavailable checker): never stage-eligible;
+    - another changed file has no verified row of its own and either every verified row exists only because of a record,
+      or nothing in the range had a dependent apart from the records, so the empty-impact event would have been raised."""
+    files = q["change_set"]["files"]
+    if not any(impact.is_decision_change(f) for f in files):
+        return []
+    why = []
+    if any(v["entity"].startswith("program_decision:") and v["verdict"] == "not_measured" for v in verdicts):
+        why.append("a decision record row is not_measured")
+    if unvouched:
+        changed = {n for f in files if not impact.is_decision_change(f) for n in f.get("node_ids", [])}
+        cited = {entry["entity"]
+                 for section in ("deterministic_core", "inferred_tail") for entry in q["impact_set"].get(section, [])
+                 if any(hop.get("to", "").startswith("program_decision:") for hop in entry.get("path", []))}
+        if all(v["entity"].startswith("program_decision:") or (v["entity"] in cited and v["entity"] not in changed)
+               for v in verdicts if v["verdict"] == "verified"):
+            why.append("every verified row exists only because of a decision record")
+        if not q.get("dependents_without_decisions"):
+            why.append("nothing but the decision records has a dependent")
+    return why
+
+
 def structural_exemption_codes() -> set[str]:
     try:
         return set(json.loads(GATE_POLICY_PATH.read_text())["structural_exemptions"]["codes"])
@@ -348,7 +391,7 @@ UNRESOLVED_MODULE_CODES = {"TS2307", "TS2688", "TS7016"}
 SHARED_KINDS = {"library", "shared_package"}
 MANDATORY_IDS = ["type_check", "contract_diff", "route_config_consistency", "schema_diff", "config_schema", "fitness_rules", "doc_reference",
                  "canary", "shell_syntax", "shell_behavior", "systemd_unit_semantics", "source_file_integrity",
-                 "source_input_contract", "trust_anchor_pin_consistency", "receipt_data"]
+                 "source_input_contract", "trust_anchor_pin_consistency", "program_decision_schema", "receipt_data"]
 SELECTABLE_IDS = ["targeted_test", "property_check"]
 # internal rules the mutation battery disables one at a time
 RULES = ["aggregate_failed_wins", "missing_required_not_measured", "disabled_mandatory_event", "inferred_boundary_hold",
@@ -655,7 +698,24 @@ def systemd_graph_parity(doc: dict, tree: build_graph.Tree) -> list[str]:
 
 
 SYSTEMD_MANDATORY_FLOOR = {"systemd_unit": ["systemd_unit_semantics"], "source_file": ["source_file_integrity"],
-                           "trust_anchor_pin": ["trust_anchor_pin_consistency"]}
+                           "trust_anchor_pin": ["trust_anchor_pin_consistency"],
+                           "program_decision": ["program_decision_schema"]}
+
+
+DECISION_CHECKER_PATH = Path(__file__).resolve().parents[1] / "governance" / "decision_schema_check.py"
+
+
+def load_decision_checker():
+    """The checker that ships beside this tool (repository tree or gate bundle).
+
+    In a caller's bundle layout that is never the measured tree. On the Program's own pull requests the gate's tools ARE
+    the pull-request head (known limit, security review F3)."""
+    spec = importlib.util.spec_from_file_location("_program_decision_schema_check", DECISION_CHECKER_PATH)
+    if spec is None or spec.loader is None:
+        raise OSError("the decision schema checker is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 _ANCHOR_UNIT_USES_RE = re.compile(
@@ -664,6 +724,28 @@ _ANCHOR_ANY_USES_RE = re.compile(
     r"^\s*uses:\s*Arcanada-one/arcanada-universal-program/\.github/workflows/graph-admission\.ya?ml@(?P<ref>\S+?)\s*(?:#.*)?$", re.M)
 _ANCHOR_PROGRAM_REF_RE = re.compile(r"^\s*program_ref:\s*['\"]?(?P<sha>[0-9a-f]{40})['\"]?\s*(?:#.*)?$", re.M)
 _ANCHOR_FINGERPRINT_RE = re.compile(r"^\s*signing_key_fingerprint:\s*['\"]?(?P<fp>SHA256:[A-Za-z0-9+/=]+)['\"]?\s*(?:#.*)?$", re.M)
+def non_regular_entry(tree, path: str, raw: bytes | None) -> str | None:
+    """Why `path` at head is not an established regular file; None for a regular file and for a plain absence.
+
+    A verifier that judges bytes must ask this first: a symlink's bytes are its link text, and a gitlink or a directory
+    may have no bytes at all. A mode is "regular" only as 100644 or 100755.
+    """
+    # Any entry above the path is wrong, a regular file's mode included. Checked even when the leaf has a mode: a
+    # worktree read goes THROUGH a symlinked parent and records the target's regular mode for the leaf.
+    for parent in Path(path).parents:
+        above = build_graph.tree_entry_mode(tree, str(parent))
+        if above is not None:
+            return f"tree entry mode {above} on a parent path at head"
+    mode = build_graph.tree_entry_mode(tree, path)
+    if mode is None and build_graph.tree_has_directory(tree, path):
+        mode = "040000"  # a directory stands here, whether or not anything in it has bytes
+    if mode is not None and mode not in build_graph.REGULAR_FILE_MODES:
+        return f"tree entry mode {mode} at head"
+    if mode is None and raw is not None:
+        return "no regular-file mode established at head"
+    return None
+
+
 ANCHOR_BUNDLE_MANIFEST = ".github/graph-admission/BUNDLE.json"
 
 
@@ -1704,6 +1786,7 @@ class Verify:
         self.ev: dict[str, dict[str, tuple[str, str]]] = {}   # verifier id → entity → (verdict, reason)
         self.canary_paths = list(getattr(a, "canary", None) or [])   # CanaryResult/v1 documents (AUP-GRAPH-008)
         self.require_committed_canary_v2 = getattr(a, "require_committed_canary_v2", False)
+        self.run_base_canaries = getattr(a, "run_base_canaries", False)
         self.canary_verified: set[str] = set()
         self.canary_discharged_tests: list[str] = []   # A2-353: test code_units whose `canary` was discharged
         self.type_check_discharged_fixtures: list[str] = []   # A2-452: uncovered fixture files, type_check discharged
@@ -2153,7 +2236,10 @@ class Verify:
         for eid in entities:
             ent = self.entities[eid]; path = ent["node"].get("path")
             raw = self.tree_head.files.get(path) if path else None
-            if raw is None:
+            irregular = non_regular_entry(self.tree_head, path, raw) if path else None
+            if irregular:  # the bytes of a symlink are its link text, not what a reader of the path gets
+                verdict, reason = "failed", f"TRUST_ANCHOR_PIN_NOT_REGULAR_FILE: {irregular}"
+            elif raw is None:
                 verdict, reason = "not_measured", "TRUST_ANCHOR_PIN_UNAVAILABLE_AT_HEAD"
             else:
                 verdict, reason = trust_anchor_pin_evaluate(raw, self.tree_head.files)
@@ -2164,6 +2250,50 @@ class Verify:
                         entities, 0 if all(v[0] == "verified" for v in verdicts.values()) else 2,
                         json.dumps({"schema": "TrustAnchorPinConsistency/v1", "rows": rows}, ensure_ascii=False, indent=1),
                         now_iso(), 0.0, "caller trust-anchor pin vs workflow and bundle", verdicts, ext="json")
+
+    def v_program_decision_schema(self):
+        entities = self.needing("program_decision_schema")
+        verdicts, rows = {}, []
+        checker = schema = None
+        unavailable = None
+        if entities:
+            try:
+                checker = load_decision_checker()
+                _, schema = checker.load_schema()
+            except Exception as exc:  # failure to run the checker is never conformance
+                unavailable = f"DECISION_CHECKER_UNAVAILABLE: {type(exc).__name__}"
+        for eid in entities:
+            path = self.entities[eid]["node"].get("path")
+            raw = self.tree_head.files.get(path) if path else None
+            # The tree entry is judged first: the scratch copy below is always a regular file, so the checker's own
+            # symlink refusal never sees what the record is in the tree.
+            irregular = non_regular_entry(self.tree_head, path, raw) if path else None
+            if irregular:
+                verdict, reason = "failed", f"DECISION_RECORD_NOT_REGULAR_FILE: {irregular}"
+            elif unavailable:
+                verdict, reason = "not_measured", unavailable
+            elif raw is None:
+                verdict, reason = "not_measured", "DECISION_RECORD_UNAVAILABLE_AT_HEAD"
+            else:
+                try:
+                    with tempfile.TemporaryDirectory() as scratch:
+                        copy_path = Path(scratch) / Path(path).name  # the checker binds `id` to the file name
+                        copy_path.write_bytes(raw)
+                        row = checker.check_file(copy_path, schema)
+                    if row["verdict"] == "conformant":
+                        verdict, reason = "verified", f"structurally conformant decision record (sha256 {row['sha256']}); no semantic or authority verdict"
+                    else:
+                        found = ", ".join(sorted({f["code"] + (":" + f["rule"] if f.get("rule") else "") for f in row["findings"]}))
+                        verdict, reason = "failed", f"decision record violates its schema: {found}"
+                except Exception as exc:
+                    verdict, reason = "not_measured", f"DECISION_CHECKER_ERROR: {type(exc).__name__}"
+            verdicts[eid] = (verdict, reason)
+            rows.append({"entity": eid, "path": path, "verdict": verdict, "reason": reason})
+        if entities:
+            self.record("v-program_decision_schema", "program_decision_schema", "verify.py program_decision_schema",
+                        entities, 0 if all(v[0] == "verified" for v in verdicts.values()) else 2,
+                        json.dumps({"schema": "ProgramDecisionSchemaVerification/v1", "rows": rows}, ensure_ascii=False, indent=1),
+                        now_iso(), 0.0, "decision record structural conformance", verdicts, ext="json")
 
     def v_systemd_unit_semantics(self):
         entities = self.needing("systemd_unit_semantics")
@@ -3582,10 +3712,31 @@ class Verify:
         def why(cv: dict) -> str:
             return f"canary {cv['plan']} ({cv['phase']}) on {cv['environment']}: {(cv.get('reason') or '')[:200]}"
 
+        # The producer's own observation of a canary the range BASE declares (base_canary). A failed
+        # committed canary stays failed; otherwise what this run observed decides the entity.
+        base_run = (base_canary.produce(self.top, self.base, self.head, ents)
+                    if getattr(self, "run_base_canaries", False) and self.mode == "diff" else None)
+        decided = {eid: verdict for eid, verdict in ((base_run or {}).get("entity_verdicts") or {}).items()
+                   if (listed.get(eid) or {}).get("verdict") != "failed"}
+        if decided:
+            doc_rows = [(rid, rel, {e: v for e, v in mine.items() if e not in decided}, meta)
+                        for rid, rel, mine, meta in doc_rows]
+            doc_rows = [row for row in doc_rows if row[2]]
+
         verdicts, lines = {}, []
         for eid in sorted(ents):
             cv = listed.get(eid)
-            if cv is None:
+            if eid in decided:
+                told = "; ".join(f"{run['id']}: {run['reason']}" for run in base_run["runs"] if eid in run["entities"])
+                # DEC-AUP-0212: credit is disabled. An observed pass stays not_measured and is never
+                # added to canary_verified; an observed failure stays a failure.
+                if decided[eid] == "failed":
+                    verdicts[eid] = ("failed", "base-declared canary run by this producer: " + told[:300])
+                else:
+                    why_not = base_canary.CREDIT_DISABLED_REASON if decided[eid] == "verified" else \
+                        "base-declared canary run by this producer"
+                    verdicts[eid] = ("not_measured", f"{why_not}: {told[:300]}")
+            elif cv is None:
                 verdicts[eid] = ("not_measured",
                                  "INFERRED_BOUNDARY_WITHOUT_CANARY: no canary result lists this entity "
                                  "(matrix P6, observed-edges-and-deploy-gate.v1 rule C1)")
@@ -3593,6 +3744,8 @@ class Verify:
                 verdicts[eid] = (cv["verdict"], why(cv))
                 if cv["verdict"] == "verified":
                     self.canary_verified.add(eid)
+            if base_run and base_run.get("error") and verdicts[eid][0] == "not_measured":
+                verdicts[eid] = ("not_measured", verdicts[eid][1] + "; " + base_run["error"])
             lines.append(f"{verdicts[eid][0]:12} {eid}  {verdicts[eid][1][:160]}")
         secs = round(time.monotonic() - t0, 2)
         cmd = "tools/graph/deploy_gate.py canary --plan <plan> --phase pre|post (results supplied with --canary)"
@@ -3606,8 +3759,19 @@ class Verify:
                         f"{sum(1 for v in vd.values() if v[0] == 'failed')} failed / "
                         f"{sum(1 for v in vd.values() if v[0] == 'not_measured')} not_measured",
                         vd, evidence_ref=rel)
-        # `v-canary` keeps the run's own log and every entity whose verdict no committed document decided.
-        rest = {eid: v for eid, v in verdicts.items() if (listed.get(eid) or {}).get("row") is None}
+        if decided:
+            mine = {eid: verdicts[eid] for eid in decided}
+            self.record(base_canary.ROW_ID, "canary", "verify.py --run-base-canaries (declaration at the range base)",
+                        sorted(mine), 1 if "failed" in decided.values() else 0,
+                        json.dumps(base_run, ensure_ascii=False, indent=1), started, secs,
+                        f"base-declared canaries: {sum(1 for v in mine.values() if v[0] == 'verified')} verified / "
+                        f"{sum(1 for v in mine.values() if v[0] == 'failed')} failed / "
+                        f"{sum(1 for v in mine.values() if v[0] == 'not_measured')} not_measured",
+                        mine, ext="json")
+            self.verifiers[-1]["base_canary"] = base_run
+        # `v-canary` keeps the run's own log and every entity whose verdict nothing above decided.
+        rest = {eid: v for eid, v in verdicts.items()
+                if eid not in decided and (listed.get(eid) or {}).get("row") is None}
         summary = (f"{len(self.canary_paths)} canary result(s), {len(doc_rows)} committed at head; "
                    f"{sum(1 for v in verdicts.values() if v[0] == 'verified')} verified / "
                    f"{sum(1 for v in verdicts.values() if v[0] == 'failed')} failed / "
@@ -4456,6 +4620,19 @@ class Verify:
                 rec["admission"]["verdict"] = "paused_safe"
         if "empty_impact_explanation" in q:
             rec["empty_impact_explanation"] = q["empty_impact_explanation"]
+        # A decision record never carries another changed file: without its own verified row that file pauses the change,
+        # whatever else was measured. This only turns an admission into a pause; no row verdict and no event of the query
+        # is changed.
+        unvouched = unvouched_beside_a_decision(q["change_set"]["files"], verdicts)
+        if unvouched and rec["admission"]["verdict"] != "refused":
+            self.events.append({"code": "DECISION_ROWS_DO_NOT_CARRY_ADMISSION", "paths": unvouched,
+                                "reason": "a decision record changed and these other changed files have no verified row of "
+                                          "their own; the record's rows vouch for the record alone"})
+            rec["admission"]["verdict"] = "paused_safe"
+        self.decision_refusal = decision_keeps_refusal(q, verdicts, unvouched)
+        if self.decision_refusal:
+            self.events.append({"code": "DECISION_KEEPS_PRODUCER_REFUSAL",
+                                "reason": "exit 3, no stage route may waive this pause: " + "; ".join(self.decision_refusal)})
         if getattr(self, "caller_graph_compatibility", None):
             rec["caller_graph_compatibility"] = self.caller_graph_compatibility
         if self.a.work_item:
@@ -4573,19 +4750,53 @@ class Verify:
                         round(time.monotonic() - t0, 2), f"crashed: {type(e).__name__}",
                         {eid: ("not_measured", f"{mid} crashed: {type(e).__name__}: {e}"[:300]) for eid in ents})
 
+    def require_head_objects(self) -> None:
+        """Refuse a head tree that names a blob no store holds. The tree loader skips such an entry silently, so without
+        this a receipt could be issued, even `admitted`, over a tree that was never read. Gitlinks name commits of
+        another repository and are normally absent: only blobs are required."""
+        if not self.a.diff:
+            return
+        head = self.a.diff.split("..")[-1]
+        listing = impact.git(["ls-tree", "-r", "-z", "--full-tree", head], self.repo.top)
+        blobs = {}
+        for info, path in (entry.split("\t", 1) for entry in listing.split("\0") if "\t" in entry):
+            _, kind, oid = info.split()
+            if kind == "blob":
+                blobs.setdefault(oid, path)
+        checked = subprocess.run(["git", "cat-file", "--batch-check"], cwd=self.repo.top, check=True, capture_output=True,
+                                 input="".join(oid + "\n" for oid in blobs).encode()).stdout.decode()
+        missing = sorted(blobs[line.split()[0]] for line in checked.splitlines() if line.endswith(" missing"))
+        if missing:
+            raise impact.Refusal("HEAD_OBJECT_MISSING", f"{len(missing)} blob(s) of the head tree are in no object store "
+                                 f"(first: {missing[0]}); no receipt can be produced over bytes that were not read",
+                                 {"paths": missing[:50], "count": len(missing)})
+
+    def producer_refusal(self, r) -> tuple[dict, int]:
+        doc = impact.refusal_doc(getattr(self, "idx", None), r, mode="diff" if self.a.diff else "worktree", tree_commit=None, tree_dirty=None,
+                                 repo=self.repo, graph_path=getattr(self, "graph_path", None), files=[])
+        return doc, 2
+
     # ---- run
     def run(self) -> tuple[dict, int]:
         t_all = time.monotonic()
         try:
+            self.require_head_objects()
             with impact_pair.trace_phase("impact-query"):
                 q = self.impact_query()
+            self.change_files = q["change_set"]["files"]
+            with impact_pair.trace_phase("prepare-head"):
+                self.prepare_head()
         except impact.Refusal as r:
-            doc = impact.refusal_doc(getattr(self, "idx", None), r, mode="diff" if self.a.diff else "worktree", tree_commit=None, tree_dirty=None,
-                                     repo=self.repo, graph_path=getattr(self, "graph_path", None), files=[])
-            return doc, 2
-        self.change_files = q["change_set"]["files"]
-        with impact_pair.trace_phase("prepare-head"):
-            self.prepare_head()
+            return self.producer_refusal(r)
+        except subprocess.CalledProcessError as e:
+            # A corrupt object or a failed `git archive` of the head must be a typed refusal, not a traceback whose
+            # exit status 1 reads like paused_safe.
+            command = e.cmd if isinstance(e.cmd, list) else [str(e.cmd)]
+            if command[:1] != ["git"]:
+                raise
+            return self.producer_refusal(impact.Refusal(
+                "SOURCE_OBJECT_UNREADABLE", f"git {command[1] if len(command) > 1 else ''} failed with exit {e.returncode} while "
+                "reading the change; no receipt can be produced", {"returncode": e.returncode}))
         with impact_pair.trace_phase("fitness-baseline"):
             self.load_baseline()
         with impact_pair.trace_phase("collect-entities"):
@@ -4606,6 +4817,7 @@ class Verify:
                         ("systemd_unit_semantics", self.v_systemd_unit_semantics),
                         ("source_file_integrity", self.v_source_file_integrity),
                         ("trust_anchor_pin_consistency", self.v_trust_anchor_pin_consistency),
+                        ("program_decision_schema", self.v_program_decision_schema),
                         ("source_input_contract", self.v_source_input_contract),
                         ("full_fallback_test", self.v_global_fallback_test), ("targeted_test", self.v_targeted_test), ("property_check", self.v_property_check)):
             with impact_pair.trace_phase("verifier-" + mid):
@@ -4615,7 +4827,7 @@ class Verify:
         rec["verify"]["seconds"]["total"] = round(time.monotonic() - t_all, 2)
         rec["verify"]["events"] = self.events + [{"code": e} for e in q.get("events", [])]
         code = 0 if rec["admission"]["verdict"] == "admitted" else 1
-        if impact_pair.blocking_query_events(q):
+        if impact_pair.blocking_query_events(q) or getattr(self, "decision_refusal", None):
             code = 3
         return rec, code
 
@@ -5026,6 +5238,14 @@ def selftest(a) -> int:
             check(f"mandatory verifier {vid}: pinned positive, identity fault and disabled controls",
                   result.returncode == 0, output=(result.stdout + result.stderr)[-2000:])
             continue
+        if vid == "program_decision_schema":
+            result = subprocess.run([sys.executable, "-m", "unittest",
+                                     "test_program_decision.ProgramDecisionVerifierTests."
+                                     "test_program_decision_verifier_enabled_fault_and_disabled_control"],
+                                    cwd=Path(__file__).parent, capture_output=True, text=True)
+            check("mandatory verifier program_decision_schema: pinned positive, violation fault and disabled control",
+                  result.returncode == 0, output=(result.stdout + result.stderr)[-2000:])
+            continue
         if vid == "trust_anchor_pin_consistency":
             result = subprocess.run([sys.executable, "-m", "unittest",
                                      "test_trust_anchor_pin.TrustAnchorPinTests."
@@ -5430,6 +5650,9 @@ def main(argv=None) -> int:
     ap.add_argument("--canary", action="append",
                     help="CanaryResult/v1 (tools/graph/deploy_gate.py canary): live-contour evidence for inferred/observed "
                          "boundary entities and canary_required edge types (AUP-GRAPH-008)")
+    ap.add_argument("--run-base-canaries", action="store_true",
+                    help="run the canaries .arcana/graph-canaries.v1.json declares at the --diff base and record "
+                         "what was observed; canary credit is disabled (DEC-AUP-0212)")
     ap.add_argument("--require-committed-canary-v2", action="store_true",
                     help="require one exact-head CanaryResult/v2 for the hosted candidate input")
     ap.add_argument("--full-test-ci", action="append", metavar="COMMITTED_PATH",

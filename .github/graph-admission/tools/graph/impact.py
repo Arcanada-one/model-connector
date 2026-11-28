@@ -80,7 +80,7 @@ FALLBACK_KINDS = {"lockfile", "global_config"}
 TEST_RE = re.compile(r"(^|/)(test|tests|__tests__|e2e|spec)(/|$)|\.(spec|test)\.[cm]?[jt]sx?$")
 FORWARD_TYPES = {"provides_route", "implements_contract", "maps_model", "deploys_to"}
 BOUNDARY_RANK = {"intra_unit": 0, "service": 1, "repo": 2}
-FILE_HASH_TYPES = {"code_unit", "document", "receipt", "deployable_unit", "systemd_unit", "source_file", "trust_anchor_pin"}  # whole-file bytes
+FILE_HASH_TYPES = {"code_unit", "document", "receipt", "deployable_unit", "systemd_unit", "source_file", "trust_anchor_pin", "program_decision"}  # whole-file bytes
 DEPLOYABLE_MANIFEST_NAMES = ("package.json", "Cargo.toml", "pyproject.toml", "setup.py", "setup.cfg", "go.mod")  # AUP-GRAPH-009: deployable_unit
 # manifests are no longer always npm — try every builder's manifest name, first one present in the tree wins
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -181,7 +181,31 @@ class Repo:
             if rp is None:
                 continue
             files.append({"path": rp, "status": {"A": "A", "M": "M", "D": "D", "T": "M", "U": "M"}.get(st[0], "M")})
+        listed = {f["path"] for f in files}
+        files.extend({"path": p, "status": status} for p, status in self.reserved_directory_changes(base, head).items()
+                     if p not in listed)
         return sorted(files, key=lambda f: f["path"])
+
+    def reserved_directory_changes(self, base: str, head: str) -> dict[str, str]:
+        """{path: "A" | "M"} for every directory that appears or changes at a reserved decision path.
+
+        git lists files, never a directory, and nothing at all for an empty tree, yet such a change is a change to that
+        path and has to be judged. This is the ONE definition: the impact change set, ci_gate's changed paths and
+        admit_change's range files all take it from here, so no route sees a narrower change than another."""
+        before, after = self.reserved_directories(base), self.reserved_directories(head)
+        return {p: "M" if p in before else "A" for p, oid in sorted(after.items()) if before.get(p) != oid}
+
+    def reserved_directories(self, rev: str) -> dict[str, str]:
+        """{scope-relative path: tree object id} of every DIRECTORY at a reserved decision path in `rev`."""
+        root = f"{self.prefix}governance/decisions/"
+        out = git(["ls-tree", "-r", "-d", "-z", rev, "--", root], self.top)
+        found = {}
+        for info, path in (entry.split("\t", 1) for entry in out.split("\0") if "\t" in entry):
+            _, kind, oid = info.split()
+            rel = self._rel(path)
+            if kind == "tree" and rel and build_graph.PROGRAM_DECISION_PATH_RE.fullmatch(rel):
+                found[rel] = oid
+        return found
 
     def worktree_files(self) -> list[dict]:
         out = git(["status", "--porcelain", "-z", "--untracked-files=all", "--", "."], self.path)
@@ -329,6 +353,8 @@ def classify_file(path: str, idx: GraphIndex | None) -> str:
             return "source_file"
         if "trust_anchor_pin" in types:
             return "trust_anchor_pin"
+        if "program_decision" in types:
+            return "program_decision"
         if "contract" in types:
             return "contract"
         if "route" in types:
@@ -496,6 +522,17 @@ def check_staleness(idx: GraphIndex, repo: Repo | None, mode: str, base: str | N
             h = sha_bytes(b) if b is not None else None
             for nid in wanted[p]:
                 checked += 1
+                # A decision entry with no bytes (gitlink without its object, dangling link) is hashed over its entry
+                # description; all this check can confirm for it is that there are still no bytes.
+                node = idx.nodes[nid]
+                bare = node.get("attrs", {}).get("entry_without_bytes") if node["type"] == "program_decision" else None
+                if bare is not None and node["content_hash"] == sha_bytes(bare.encode()):
+                    if b is None:
+                        continue
+                    # For a directory the object reader returns the tree object, so compare the tree id itself.
+                    if (mode == "diff" and repo is not None and bare.startswith("tree-entry 040000 ")
+                            and repo.reserved_directories(ref).get(p) == bare.rsplit(" ", 1)[1]):
+                        continue
                 if idx.nodes[nid]["content_hash"] != h:
                     mismatched.append({"node": nid, "graph_hash": idx.nodes[nid]["content_hash"], "tree_hash": h})
         if mismatched:
@@ -579,7 +616,7 @@ def traverse(idx: GraphIndex, seeds: set[str], max_depth: int | None, edge_types
 # ----------------------------------------------------------------------------------------------- query
 def query(idx: GraphIndex, files: list[dict], *, mode: str, base: str | None = None, head: str | None = None,
           tree_commit: str, tree_dirty: bool, repo: Repo | None = None, reader=None, max_depth: int | None = DEFAULT_MAX_DEPTH,
-          edge_types: set[str] | None = None, rules: set[str] | None = None, graph_path: str | None = None, graph_role: str = "base") -> dict:
+          edge_types: set[str] | None = None, rules: set[str] | None = None, graph_path: str | None = None, graph_role: str = "base", probe: dict | None = None) -> dict:
     rules = set(RULES) if rules is None else set(rules)
     if "edge_filter" not in rules:
         edge_types = None
@@ -694,7 +731,7 @@ def query(idx: GraphIndex, files: list[dict], *, mode: str, base: str | None = N
                                       f"{', '.join(unknown[:5])}{' …' if len(unknown) > 5 else ''}; the graph does not cover "
                                       f"what is being changed — rebuild it or fix the extractor", {"files": files})
     out["seeds"] = sorted(seeds)
-    imp = {"method": f"reverse traversal (dependents) + forward declared-by hops (provides_route, implements_contract, "
+    imp = {"method": f"each changed decision record's own row + reverse traversal (dependents) + forward declared-by hops (provides_route, implements_contract, "
                      f"maps_model of the same file, deploys_to); best path = fewest inferred/observed hops, then shortest; "
                      f"max_depth {max_depth if max_depth is not None else 'unlimited'}",
            "max_depth": max_depth, "edge_types": sorted(edge_types) if edge_types else "all",
@@ -704,6 +741,15 @@ def query(idx: GraphIndex, files: list[dict], *, mode: str, base: str | None = N
     for e in reached:
         non_det = any(h["provenance"] != "deterministic" for h in e["path"])
         (imp["inferred_tail"] if non_det else imp["deterministic_core"]).append(e)
+    own = [nid for nid in sorted(seeds) if idx.nodes.get(nid, {}).get("type") in LISTED_WHEN_CHANGED]
+    # What the change reaches without the changed decision records' own dependents: the only answer to the empty-impact
+    # prediction. Citation edges are new with the program_decision node, so they must not answer for another file.
+    decision_seeds = {nid for nid in traversal_seeds if idx.nodes.get(nid, {}).get("type") == "program_decision"}
+    others = reached if not decision_seeds else traverse(idx, traversal_seeds - decision_seeds, max_depth, edge_types,
+                                                        rules, open_containment)
+    if probe is not None:
+        probe["non_decision_dependents"] = bool(others)
+    imp["deterministic_core"].extend(changed_record_entry(nid, idx.nodes[nid]["type"]) for nid in own)
     normal_ids = {e["entity"] for e in reached}
     if fallback_files and "global_fallback" in rules:
         trig = fallback_files[0]
@@ -731,11 +777,18 @@ def query(idx: GraphIndex, files: list[dict], *, mode: str, base: str | None = N
                     "by_node_type": _count(e["node_type"] for e in imp["deterministic_core"] + imp["inferred_tail"]),
                     "service_boundary_entries": sum(1 for e in imp["inferred_tail"] if e["boundary"] in ("service", "repo")),
                     "uncovered_files": uncovered, "new_files": new_files, "graph_nodes": len(idx.nodes)}
-    non_doc = [f for f in cs["files"] if f["kind"] not in DOC_KINDS and not self_verifying_leaf(idx, f)]
-    if imp["total"] == 0 and not imp["global_fallback"]["triggered"] and non_doc and "empty_impact_event" in rules:
+    pairing = decision_pin_pairing(cs["files"])
+    non_doc = [f for f in cs["files"] if f["kind"] not in DOC_KINDS
+               and (not self_verifying_leaf(idx, f) or (pairing and is_decision_change(f)))]
+    # The prediction to explain is about DEPENDENTS of the other files. Neither a changed record's own row nor its citers
+    # is one (the F4 rule: no wider admission than before the record had a node).
+    if not others and not imp["global_fallback"]["triggered"] and non_doc and "empty_impact_event" in rules:
         per_file = []
         for f in non_doc:
-            if f.get("new"):
+            if pairing and is_decision_change(f):
+                why = ("a decision record change does not accompany a trust-anchor pin change "
+                       "(Root ruling 2026-11-27T13:40:10Z)")
+            elif f.get("new"):
                 why = "new file (status A): no consumer can exist in the graph before it is committed"
             elif f.get("uncovered"):
                 why = "uncovered file kind: the builder yields no node for it (see manifest.language_coverage)"
@@ -759,14 +812,50 @@ def query(idx: GraphIndex, files: list[dict], *, mode: str, base: str | None = N
     return out
 
 
-SELF_VERIFYING_LEAF_TYPES = {"trust_anchor_pin"}
+SELF_VERIFYING_LEAF_TYPES = {"trust_anchor_pin", "program_decision"}
+# Root ruling 2026-11-27T07:05:10Z (Program#693): a changed decision record gets a verdict row, so it IS an impacted entity
+# and the receipt lists it. Decision records only: a lone trust-anchor pin keeps main's behaviour.
+LISTED_WHEN_CHANGED = {"program_decision"}
+CHANGED_RECORD_VIA = "changed-decision-record"
+
+
+def changed_record_entry(nid: str, node_type: str) -> dict:
+    """The impact row of a changed record itself. Its hop is synthetic and says so in `via`; no graph edge type is
+    borrowed, so it selects no verifier beyond the node type's own."""
+    return {"entity": nid, "node_type": node_type, "depth": 0, "boundary": "intra_unit",
+            "path": [{"from": nid, "to": nid, "edge_type": "changed_record", "provenance": "deterministic",
+                      "via": CHANGED_RECORD_VIA}], "verifier_hint": ""}
+
+
+def is_changed_record_entry(entry: dict) -> bool:
+    hops = [h for p in entry.get("revision_paths", [entry]) for h in (p.get("path") or [])]
+    return bool(hops) and all(h.get("via") == CHANGED_RECORD_VIA for h in hops)
+
+
+
+def is_decision_change(f: dict) -> bool:
+    ids = f.get("node_ids") or []
+    return bool(ids) and all(i.startswith("program_decision:") for i in ids)
+
+
+def decision_pin_pairing(files: list[dict]) -> bool:
+    """Root ruling 2026-11-27T13:40:10Z (Program#693): a decision change does not qualify as the accompanying file for a
+    pin change. Before decision records were graph nodes, such a file was uncovered and the range raised the empty-impact
+    event unless something else in it had dependents. That stays: with both kinds in one change, neither the record's
+    self-verifying leaf rule, nor the added-record rule, nor the record's own dependents silence the event."""
+    return (any(is_decision_change(f) for f in files)
+            and any(i.startswith("trust_anchor_pin:") for f in files for i in f.get("node_ids") or []))
 
 
 def self_verifying_leaf(idx: "GraphIndex", f: dict) -> bool:
     """Muneral 7fbbccbe (b1). A trust-anchor pin has no consumers by design: its mandatory verifier compares the file with its
     peers (caller workflow, bundle manifest) and returns a verdict row for the node itself. An empty impact set therefore
     predicts nothing that needs explaining, and raising EMPTY_IMPACT_REQUIRES_EXPLANATION (exit 3) would make the hosted
-    stage, which accepts only verifier exits 0/1, refuse every change to it. Only a file whose EVERY node is of such a type."""
+    stage, which accepts only verifier exits 0/1, refuse every change to it. Only a file whose EVERY node is of such a type.
+
+    A `program_decision` is NOT consumer-free by design. Literal-path citations from markdown and receipts are graph edges,
+    so a cited record has a non-empty impact set; readers that build the path at run time (globs, f-strings) are not
+    graphed. The leaf rule only says that an uncited record's change is judged by its own mandatory verdict row."""
     ids = f.get("node_ids") or []
     return bool(ids) and all(idx.nodes.get(i, {}).get("type") in SELF_VERIFYING_LEAF_TYPES for i in ids)
 

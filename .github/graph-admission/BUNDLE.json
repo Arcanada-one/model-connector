@@ -1,18 +1,18 @@
 {
- "bundle_digest": "sha256:d8874dfab8236aadca2bf20627d3cd331376c7474a81d2e0afa25c220f0dfb1e",
+ "bundle_digest": "sha256:c745e574ebf8c33f6327cf23f2be614b048c1711c5ac0fb1712ecfb567a5a027",
  "files": [
   {
-   "blob_oid": "8813746a06478bf2de69b67d1e5e4125a3ef6bd7",
+   "blob_oid": "ef92e9b63f75083ace093fa1aa916712440d50aa",
    "note": "the workflow file itself; it is already running by the time the job checks the bundle \u2014 so THIS run cannot vouch for it. The next run's verify_bundle hashes it against this entry (BUNDLE_WORKFLOW_DIGEST_MISMATCH) and the self-update battery's B8 refuses a change to it that this manifest does not attest (KB-039, DEC-AUP-0036)",
    "path": ".github/workflows/graph-admission.yml",
-   "sha256": "sha256:a26968b525050e4a55e697a73284bb92ca19bd8cf192272a8f64be1785b4afc1",
+   "sha256": "sha256:49e6e55e64fcf7cad37d209b8c3b8a769ac830182d86d5f7a97889acdaa99d67",
    "vendored_to": "graph-admission.yml",
    "verified_by_the_job": false
   },
   {
-   "blob_oid": "9c8eb73d56cba2f0f15b0d99399f81e98bee4c42",
+   "blob_oid": "94b0eec53592dc2a73f55ebaf7faf30891831c8b",
    "path": "tools/ci/stage_userpath.py",
-   "sha256": "sha256:7a141c751909521dbc3697638142f65cb461aa0434ee827e1e41fde0d653a1ef"
+   "sha256": "sha256:c593bc3867d12ca642de95694abaca640745d9c5f6732b11e285105dbb934095"
   },
   {
    "blob_oid": "efc81c515d5508c615cd252dc1f99b69cfc08a85",
@@ -23,6 +23,16 @@
    "blob_oid": "3378fd10e9cf5e25482be8c5620ca0d3127bd5f1",
    "path": "governance/decisions/DEC-AUP-0167.md",
    "sha256": "sha256:2a901098cf76366eae4159f7c254830ec10619be79205bb283fc6568b50355e6"
+  },
+  {
+   "blob_oid": "ea1f668cbd38427395637fa14a08171bcbb93a98",
+   "path": "tools/governance/decision_schema_check.py",
+   "sha256": "sha256:18ee915c8b0bfbd19745dd8e7a16f90581162040f157587754a8e89ba7d29319"
+  },
+  {
+   "blob_oid": "3cfde286c7025d82cb1c94d48d9f8de75eff4f92",
+   "path": "contracts/program-decision/program-decision.v1.json",
+   "sha256": "sha256:a94cf372869a7328bb89c614f8c9ca3c27d56f42ee424aa75a8fe0ad8a61375c"
   },
   {
    "blob_oid": "7030e71d571f4f5def11e87c7889bfc80bd5379b",
@@ -45,9 +55,9 @@
    "sha256": "sha256:9cc0533c3f2ccb2a6b9f0294bf550565b4b11d075aa76e81d9a8d49c294a6a9a"
   },
   {
-   "blob_oid": "c4d01c99884049d4327739948d970b68d63ae265",
+   "blob_oid": "306de441cd27f2a99b808dd7bd1cc1c854ff3828",
    "path": "tools/graph/admit_change.py",
-   "sha256": "sha256:749bb756532b546433f96cede7e696c74541d71cad27c5fceb630e48a7114beb"
+   "sha256": "sha256:d10f4743a7607bcdd591e247587d4575dd86ff5b9f003cfcee8238debb810694"
   },
   {
    "blob_oid": "0ecd68b4d73437c73dab4b156f4bf57e42eb5277",
@@ -55,9 +65,9 @@
    "sha256": "sha256:339dcff4cd1e1915b9712387658f5ba9bee1667240f3f1d593423cd97d33d65e"
   },
   {
-   "blob_oid": "5da8009dea75c2f5694338598cc4c6fbc4d589c1",
+   "blob_oid": "0fa707f11cdd1e207a1b4c1baaceb71e0adc7eb7",
    "path": "tools/graph/schema_check.py",
-   "sha256": "sha256:bd0341e638fe3bf5a71481fad888d5a7b9732ebdda4d3f6ba3584ae5c904a267"
+   "sha256": "sha256:ed2db2f39de8dd770d9785b5f092c56bdd03ee2683ab21ec179d8152a9b179ce"
   },
   {
    "blob_oid": "b1c1246cdd1d8450a82e719159042a1d4470cedd",
@@ -65,9 +75,9 @@
    "sha256": "sha256:e16418a84a4d5876f1a34308c33177493331b7ca32cffe1ab67659270d97c7eb"
   },
   {
-   "blob_oid": "c9d20aea0b2748f85b4f5d4010ec060455638138",
+   "blob_oid": "64a906f17c933e91fceeeb7be8b222b80727bf9d",
    "path": "tools/graph/build_graph.py",
-   "sha256": "sha256:95be0b1ba4c1b6a91b70a1e3c4741bdf7e545f4441cb6e52f5a83f23e2a20fa2"
+   "sha256": "sha256:58c4a3f5a8910252dd258ec5d132507dda89af92e39244f1083c77dc5413b88f"
   },
   {
    "blob_oid": "f95691cf3bccb4119dd17f779b7fdaf19a2c328f",
@@ -140,14 +150,14 @@
    "sha256": "sha256:bef3f824ab4a1b675ae30879de65bd0dd3cf5697c924af446caddd7a2ce73eeb"
   },
   {
-   "blob_oid": "4f4ea2224093dc96742ae2f12bdbcfb75b6e1175",
+   "blob_oid": "fdfde9949ed2dd9d6d4d1b473ebc76b8e129befd",
    "path": "tools/graph/impact.py",
-   "sha256": "sha256:f934afb7b3a29e64b757ab44e8fbfc385a0bf2e0686dd123e75239a40f010b56"
+   "sha256": "sha256:5a400c75e108fbb4ffda4343fce9b6a59cdba00088789009bcb9e56549454529"
   },
   {
-   "blob_oid": "8c13037153352cb7cb5475571e5ef1aa92e875a1",
+   "blob_oid": "ca425bad01e13779ab1938effa22a1889a5f227e",
    "path": "tools/graph/impact_pair.py",
-   "sha256": "sha256:721d847010421bed79f4f13dd4ce6b037d648b505c3efcf395cfab23eb65a1fc"
+   "sha256": "sha256:19336777a312e7b3fdc6f9035308ab34b2c751b64c5ceb424fbcba209ded87f7"
   },
   {
    "blob_oid": "81c53e25214deb7b4b543fb4a245a7db78142a06",
@@ -160,9 +170,9 @@
    "sha256": "sha256:78ea54f5ab290f09620b06411dea66e27652036312bea199c18215fc4b5f97d6"
   },
   {
-   "blob_oid": "e5ca30a0fc8e6231dc75f1005af97bb592b55bb4",
+   "blob_oid": "f884b7b2e64869099b2178e51926493a1d3cded2",
    "path": "tools/graph/verify.py",
-   "sha256": "sha256:ec596a2b66288deca50365474de0a798e3eb31e7cb6419f717df00d1edac2719"
+   "sha256": "sha256:36e1b18b90a1703f9f1372955fbdbc63aaf0d4664ce931ce0f9cd42889746d82"
   },
   {
    "blob_oid": "e9887ab113d3ef71f0dd41cc546b97a348c7d2da",
@@ -188,6 +198,11 @@
    "blob_oid": "25ab8b810669ab9413c165e33ac8ed76be3128f7",
    "path": "tools/graph/canary_evidence.py",
    "sha256": "sha256:7b1eb575fb16cbb98ed006cb05400b688c2af929f184addb03c78e8318427226"
+  },
+  {
+   "blob_oid": "6de7099f967e0f980ffbf61c36fb96bc03d01456",
+   "path": "tools/graph/base_canary.py",
+   "sha256": "sha256:c127ef51ee25590bad4610b87c9a0b6eb9519e6de900279c9732216dc36e3b3a"
   },
   {
    "blob_oid": "45b325528d0bbb97823988f80f8d5d649362cdcc",
@@ -230,9 +245,9 @@
    "sha256": "sha256:bcc2b9c986588c689a9ef015e04dcaf2e69971cf64c69e761138de70c19258a7"
   },
   {
-   "blob_oid": "046036518bd8fbed307b30e06f78ab56c9c046e0",
+   "blob_oid": "a5c4e60ae6f30a6048bf097eed269e897d1c4cbc",
    "path": "tools/graph/ci_gate.py",
-   "sha256": "sha256:3418afdbc0e832309a81c61d6e1187286dd107efd661640189de1041b41cbdbc"
+   "sha256": "sha256:d9923e4912a1ac46b33b0f0f33106afbe447408459992f0d9f30b6f190c54290"
   },
   {
    "blob_oid": "2b4531d206c51f7a60aa5b461663a0e4e4c2fa24",
@@ -240,19 +255,19 @@
    "sha256": "sha256:22db56e7599d7dcb9001a60a0e1de1828d0ecc652b1361495fab3834906ff89b"
   },
   {
-   "blob_oid": "3d33a146b9472c45a57f89a967307ab71804b148",
+   "blob_oid": "08ed28e0f9b21570fd6689643dbc87289cf0e3e6",
    "path": "contracts/graph-verified-change/relationship-graph.v1.json",
-   "sha256": "sha256:69a28a2311d645e6c4d3815dc28df1cd80c86032d3a5364ce09bd91237379fb4"
+   "sha256": "sha256:bedd1f6ec1fa4cc8ad16b6987b9cc46cd62a8c1308c7d12f1d349d4901953b80"
   },
   {
-   "blob_oid": "c05e7d295a7eaf9fc8cc95e07767672b78d7144f",
+   "blob_oid": "0c305eca6da2fea6b04d187973a7b7c5083c82b1",
    "path": "contracts/graph-verified-change/change-admission-receipt.v1.json",
-   "sha256": "sha256:8cbaf7fc3c32fdfdd02872d1b0ebfb4cd226f9bba53135805591ab425c2ba4db"
+   "sha256": "sha256:aae6b4c1217d0d59173b0988b510fd3695341267dc9b37738af576717ed85d4d"
   },
   {
-   "blob_oid": "8cf5f61edda951305c53d2231d46eb79afcbed07",
+   "blob_oid": "a4bf46c6f34ea4df5ef4f31eb00b9167d65f4a38",
    "path": "contracts/graph-verified-change/verifier-matrix.v1.json",
-   "sha256": "sha256:a4a2e6458b6ef529d80ef78be0a643816ea4dfbe06a6a0db7f77dc41e5849ee5"
+   "sha256": "sha256:0856ac8fe09795431c1c6a0f7c1331bfcd5bcedcfc2e3a57fba344e580bdf26e"
   },
   {
    "blob_oid": "3deb84411b7a5580d20a679211f94efb4ccee6ba",
@@ -271,7 +286,7 @@
   "tool": "tools/graph/ci_gate.py",
   "version": "1.0.0"
  },
- "program_ref": "c26664a8ed5ef26e3dedf033d2ad81a2681f699c",
+ "program_ref": "c2f8118da18a6e455563df1e93114f89dbcbfe89",
  "program_repo": "Arcanada-one/arcanada-universal-program",
  "provisional_until_fable_review": true,
  "rule": "The workflow refuses unless every file's sha256 matches this manifest AND the caller's `program_ref` input matches `program_ref` here. The bundle is a VENDORED copy of one pinned program-repo SHA (the program repository is private and no shared credential exists to check it out from a caller's CI). A pull request that changes anything under the bundle directory is refused by the gate job \u2014 a bundle refresh is its own pull request. Each entry's `blob_oid` is the git object id the bytes were read at: `git hash-object <file>` must equal it, which is how a caller with no credential for the program repository can CONTRADICT this manifest offline (DEC-AUP-0036 R2). Every byte here was read from the object store at program_ref, never from a working tree (R1).",

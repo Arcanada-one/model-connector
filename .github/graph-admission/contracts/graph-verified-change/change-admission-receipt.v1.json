@@ -127,6 +127,7 @@
      "source_file",
      "systemd_unit",
      "trust_anchor_pin",
+     "program_decision",
      "test",
      "receipt",
      "other"
@@ -231,6 +232,7 @@
     "systemd_unit_semantics",
     "source_file_integrity",
     "trust_anchor_pin_consistency",
+    "program_decision_schema",
     "receipt_data"
    ],
    "optional": [

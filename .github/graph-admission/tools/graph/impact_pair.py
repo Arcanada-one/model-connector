@@ -406,6 +406,23 @@ def env_example_key_delta(repo: impact.Repo, base: str, head: str, files: list[d
     return set(removed) | set(added)
 
 
+def added_self_verifying_only(head_idx: impact.GraphIndex, merged: dict, before: dict, after: dict) -> bool:
+    """A base-only empty-impact event is moot only when EVERY file that raised it is an ADDED decision record at head.
+
+    An added file has no node at base, so the base traversal cannot see that head covers it with its own mandatory verdict
+    row. Anything else keeps the event: a head event, a modified or deleted file, one file without such a node, and any
+    other self-verifying type (a lone added trust-anchor pin behaves as on main)."""
+    if any(e.get("code") == "EMPTY_IMPACT_REQUIRES_EXPLANATION" for e in after["events"]):
+        return False
+    metadata = before.get("empty_impact_explanation", {}).get("graph_metadata", {})
+    raised = {row["path"] for row in metadata.get("per_file", [])}
+    files = {f["path"]: f for f in merged["change_set"]["files"]}
+    return bool(raised) and all(
+        path in files and files[path]["status"] == "A" and impact.self_verifying_leaf(head_idx, files[path])
+        and all(head_idx.nodes[i]["type"] in impact.LISTED_WHEN_CHANGED for i in files[path]["node_ids"])
+        for path in raised)
+
+
 def query(base_idx: impact.GraphIndex, head_idx: impact.GraphIndex, files: list[dict], *,
           repo: impact.Repo, base: str, head: str, tree_commit: str, tree_dirty: bool,
           max_depth=impact.DEFAULT_MAX_DEPTH, graph_path=None, head_graph_path=None, edge_types=None) -> dict:
@@ -420,13 +437,14 @@ def query(base_idx: impact.GraphIndex, head_idx: impact.GraphIndex, files: list[
                 f["_config_schema_keys"] = sorted(env_keys)
     common = dict(mode="diff", base=base, head=head, tree_commit=tree_commit, tree_dirty=tree_dirty,
                   repo=repo, max_depth=max_depth, edge_types=edge_types)
-    before = impact.query(base_idx, copy.deepcopy(query_files), graph_path=graph_path, **common)
+    base_probe, head_probe = {}, {}
+    before = impact.query(base_idx, copy.deepcopy(query_files), graph_path=graph_path, probe=base_probe, **common)
     head_files = [f for f in query_files if f["status"] not in {"D", "R"}]
     # A deletion-only range still binds and checks the head graph, even with no head seeds.
     head_stale = impact.check_staleness(head_idx, repo, "diff", base, tree_commit, tree_dirty,
                                        set(), set(impact.RULES), head=head, graph_role="head")
     after = impact.query(head_idx, copy.deepcopy(head_files), graph_role="head",
-                         graph_path=head_graph_path, **common) if head_files else None
+                         graph_path=head_graph_path, probe=head_probe, **common) if head_files else None
     # DEC0146: no envelope/qualification fact means byte-identical legacy behavior.
     if any(node.get('attrs', {}).get('selected_dependencies')
            for idx in (base_idx, head_idx) for node in idx.nodes.values()):
@@ -456,15 +474,30 @@ def query(base_idx: impact.GraphIndex, head_idx: impact.GraphIndex, files: list[
     out["impact_set"]["method"] = "Union of independently revision-bound base/head traversals; " + before["impact_set"]["method"]
     if after and after["impact_set"]["global_fallback"]["triggered"]:
         out["impact_set"]["global_fallback"] = after["impact_set"]["global_fallback"]
-    # Never carry a base-only 'new file has no consumers' explanation into a measured head.
-    if entries or out["impact_set"]["global_fallback"]["triggered"]:
+    # Never carry a base-only 'new file has no consumers' explanation into a measured head. Only DEPENDENTS answer that
+    # prediction.
+    dependents = any(not impact.is_changed_record_entry(entry) for paths in entries.values() for _, _, entry in paths)
+    # Judged on the files of BOTH revisions: a pin added or deleted, or a record added or deleted, is seen by one only.
+    pairing = impact.decision_pin_pairing(out["change_set"]["files"])
+    records = any(impact.is_decision_change(f) for f in out["change_set"]["files"])
+    if records:  # a record's own row and its citers never answer for another file
+        dependents = any(p.get("non_decision_dependents") for p in (base_probe, head_probe))
+        # For verify.py: whether a graph without decision nodes would have found a dependent in this range.
+        out["dependents_without_decisions"] = dependents or bool(out["impact_set"]["global_fallback"]["triggered"])
+    if dependents or out["impact_set"]["global_fallback"]["triggered"]:
         out.pop("empty_impact_explanation", None)
         out["events"] = [e for e in out["events"] if e.get("code") != "EMPTY_IMPACT_REQUIRES_EXPLANATION"]
+    elif after and not pairing and added_self_verifying_only(head_idx, out, before, after):
+        out.pop("empty_impact_explanation", None)
+        out["events"] = [e for e in out["events"] if e.get("code") != "EMPTY_IMPACT_REQUIRES_EXPLANATION"]
+    if (records and not dependents and "empty_impact_explanation" not in out
+            and "empty_impact_explanation" in (after or {})):  # only head saw both kinds: its explanation goes with its event
+        out["empty_impact_explanation"] = copy.deepcopy(after["empty_impact_explanation"])
     out["events"] = [{**e, "revision": "base"} for e in out["events"]]
     if after:
         out["events"].extend({**e, "revision": "head"} for e in after["events"]
                              if not (e.get("code") == "EMPTY_IMPACT_REQUIRES_EXPLANATION"
-                                     and (entries or out["impact_set"]["global_fallback"]["triggered"])))
+                                     and (dependents or out["impact_set"]["global_fallback"]["triggered"])))
     missing = sorted(f["path"] for f in head_files
                      if (Path(f["path"]).suffix.lower() in SOURCE_EXTS | {".sh", ".bash", ".bats"}
                          or build_graph.operational_config_kind(f["path"]))
@@ -1354,7 +1387,8 @@ def validate_systemd_admission_floor(matrix: dict, present_types: set[str]) -> N
     """Independent fixed floor for admission; deliberately duplicates verify.py's constant."""
     fixed_systemd_floor = {"systemd_unit": ("systemd_unit_semantics",),
                            "source_file": ("source_file_integrity",),
-                           "trust_anchor_pin": ("trust_anchor_pin_consistency",)}
+                           "trust_anchor_pin": ("trust_anchor_pin_consistency",),
+                           "program_decision": ("program_decision_schema",)}
     for node_type, floor in fixed_systemd_floor.items():
         if node_type not in present_types:
             continue

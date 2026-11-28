@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Arcanada-one/arcanada-universal-program/contracts/program-decision/program-decision.v1.json",
+  "title": "ProgramDecision/v1 structural envelope",
+  "description": "Structural conformance is neither semantic approval nor effect authority. Domain-specific fields are retained. Condition leaves must be explicit nonblank text; this schema does not evaluate their truth. Historical documents are checked as supplied, never silently amended or grandfathered.",
+  "type": "object",
+  "required": ["schema", "id", "title", "rule", "evidence_gate", "reverse_if"],
+  "properties": {
+    "schema": {"const": "ProgramDecision/v1"},
+    "id": {"type": "string", "minLength": 12, "maxLength": 12, "pattern": "^DEC-AUP-[0-9]{4}$"},
+    "title": {"$ref": "#/$defs/nonblank"},
+    "rule": {"$ref": "#/$defs/condition"},
+    "evidence_gate": {"$ref": "#/$defs/condition"},
+    "reverse_if": {"$ref": "#/$defs/condition"},
+    "status": {"$ref": "#/$defs/nonblank"},
+    "authority": {"$ref": "#/$defs/nonblank"},
+    "reversible": {"type": "boolean"}
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "nonblank": {"type": "string", "pattern": "\\S"},
+    "condition": {
+      "oneOf": [
+        {"$ref": "#/$defs/nonblank"},
+        {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/condition"}},
+        {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/nonblank"},
+          "additionalProperties": {"$ref": "#/$defs/condition"}
+        }
+      ]
+    }
+  }
+}

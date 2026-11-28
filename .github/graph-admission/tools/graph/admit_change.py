@@ -223,6 +223,10 @@ def range_files(repo: Path, base: str, head: str) -> list[dict]:
         path = fields[i + n]
         files.append({"path": path, "status": status})
         i += n + 1
+    import impact as impact_mod  # sibling tool, reused as a library (bundled)
+    listed = {f["path"] for f in files}
+    files.extend({"path": p, "status": s} for p, s in impact_mod.Repo(repo).reserved_directory_changes(base, head).items()
+                 if p not in listed)
     return sorted(files, key=lambda f: f["path"])
 
 
@@ -4975,6 +4979,7 @@ def gate(repo: Path, base: str, head: str, receipt_paths: list[Path], policy: di
         # every ordinary gate check below still runs.
         stage_ok = False
         stage_nm_entities: set[str] = set()
+        current_source_excuse_check: dict | None = None
         if stage_evidence_path is not None:
             stage_doc, stage_problems = stage_evidence_for_receipt(
                 Path(rec["path"]), doc, repo, base, head, stage_evidence_path,
@@ -5028,11 +5033,17 @@ def gate(repo: Path, base: str, head: str, receipt_paths: list[Path], policy: di
             else:
                 stage_ok = True
                 rec["current_source_stage"] = current_doc
-                checks.append({"id": "CURRENT-SOURCE-STAGE", "code": "CURRENT_SOURCE_STAGE_ELIGIBLE",
-                               "verdict": "admit",
-                               "detail": ("the exact current-source CLI outcome qualifies this admitted/verified or "
-                                          "paused-safe/NM-only raw CAR for DEC-AUP-0167; CAR bytes and verdicts remain unchanged"),
-                               "receipt": Path(rec["path"]).name})
+                current_check = {"id": "CURRENT-SOURCE-STAGE", "code": "CURRENT_SOURCE_STAGE_ELIGIBLE",
+                                 "verdict": "admit",
+                                 "detail": ("the exact current-source CLI outcome qualifies this admitted/verified or "
+                                            "paused-safe/NM-only raw CAR for DEC-AUP-0167; CAR bytes and verdicts remain unchanged"),
+                                 "receipt": Path(rec["path"]).name}
+                checks.append(current_check)
+                # DEC-AUP-0218: the C12 excuse needs a caller repository judged by the pinned Program
+                # bundle. Program judging its own change with its candidate tree does not get it.
+                if current_doc["tools_origin"] == "pinned_program_bundle":
+                    stage_nm_entities = set(current_doc["not_measured_entities"])
+                    current_source_excuse_check = current_check
 
         stale = (doc.get("staleness") or {}).get("verdict")
         if stale != "fresh":
@@ -5255,13 +5266,25 @@ def gate(repo: Path, base: str, head: str, receipt_paths: list[Path], policy: di
             add("C12", f"{Path(rec['path']).name}: {problem}")
         # An exact eligible DEC-AUP-0167 record may carry a C1 canary measurement that remains
         # NOT_MEASURED. Keep that raw verdict honest; only the matching stage-bound NM entity is
-        # excused from this C12 refusal. A failed or verified claim, an invalid stage record, and
-        # every non-stage route still require the ordinary native canary coverage.
+        # excused from this C12 refusal. Both stage routes bind that set to the raw CAR rows
+        # (StageEvidence/v1 `nm_entities`, current-source `not_measured_entities`), so a verified
+        # claim that C19 downgrades is not in it. A failed or verified claim, an invalid stage
+        # record, every non-stage route and the Program current-source self-route still require
+        # the ordinary native canary coverage (DEC-AUP-0218). The excuse grants no canary credit.
         stage_nm_c1 = {entity for entity in stage_nm_entities
                        if verdict_of.get(entity) == "not_measured"}
         boundary = [e for e in boundary_inferred
                     if e not in canary_entities and e not in valid_exempt
                     and e not in structural_exclusions and e not in stage_nm_c1]
+        if current_source_excuse_check is not None:
+            # Name what the current-source stage alone kept off C12, in the gate output only.
+            excused = sorted({e for e in boundary_inferred
+                              if e in stage_nm_c1 and e not in canary_entities and e not in valid_exempt
+                              and e not in structural_exclusions})
+            if excused:
+                excuse = {"decision": "DEC-AUP-0218", "entities": excused}
+                current_source_excuse_check["c12_excused_by_stage_nm"] = excuse
+                rec["current_source_stage"]["c12_excused_by_stage_nm"] = excuse
         if boundary:
             add("C12", f"{Path(rec['path']).name}: {len(boundary)} boundary entity(ies) reached over an "
                        f"inferred/observed edge with no canary", sorted(set(boundary)))
@@ -7025,6 +7048,7 @@ CURRENT_SOURCE_OUTCOME_FILES = (
     "tools/graph/build_graph.py",
     "tools/graph/impact.py",
     "tools/graph/verify.py",
+    "tools/graph/base_canary.py",
     "tools/graph/admit_change.py",
     "tools/graph/source_input_contract.py",
     "tools/graph/test_source_input_contract.py",
@@ -7257,6 +7281,7 @@ def current_source_stage_outcome_for_receipt(receipt_path: Path, receipt: dict, 
         "raw_car_admission": raw_admission,
         "raw_car_counts": counts,
         "not_measured_entities": sorted(row["entity"] for row in rows if row["verdict"] == "not_measured"),
+        "tools_origin": program_source["origin"],
         "producer_outcome": "admitted_verified_exit_zero" if admitted_verified else "paused_safe_nm_exit_one",
         "process_outcome": "ProgramCurrentSourceCLIOutcome/v1",
         "userpath_result_sha256": result_digest,

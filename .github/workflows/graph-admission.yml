@@ -2313,7 +2313,7 @@ jobs:
             VERIFY_ARGV=(python3 "$GRAPH_TOOLS_ROOT/tools/graph/verify.py" --repo . --diff "$RANGE_BASE..$RANGE_HEAD"
               --graph "$CANDIDATE_ROOT/base-graph.json" --out "$CANDIDATE_ROOT/receipt.json" --json
               --workdir "$CANDIDATE_ROOT/work" --verifier-out "$CANDIDATE_ROOT/verifier-out"
-              --phase-log "$CANDIDATE_ROOT/phase.jsonl")
+              --phase-log "$CANDIDATE_ROOT/phase.jsonl" --run-base-canaries)
             if [ -n "${EMPTY_IMPACT_EXPLANATION:-}" ] || [ -n "${EMPTY_IMPACT_CLAIM_FILE:-}" ]; then
               VERIFY_ARGV+=(--empty-impact-explanation "$EMPTY_IMPACT_PATH")
             fi

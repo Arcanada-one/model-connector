@@ -675,7 +675,8 @@ def check_receipt_data_row(v: dict, doc: dict) -> bool:
     return True
 
 
-def check_receipt(doc: dict, schema: dict, disabled=frozenset(), arm_definition=None) -> list[dict]:
+def check_receipt(doc: dict, schema: dict, disabled=frozenset(), arm_definition=None,
+                  trusted_rows=frozenset()) -> list[dict]:
     c = Ctx(doc, schema, disabled)
     F = schema["fields"]
     if doc.get("schema") != schema["document_schema_name"]:
@@ -1103,6 +1104,10 @@ def check_receipt(doc: dict, schema: dict, disabled=frozenset(), arm_definition=
                            for i in (rec.get("verifier_ids") or [])}} | (ents & quieted))
         if v.get("id") not in cashed_ids and not (ents & quieted):
             continue
+        # A caller that has itself re-derived a producer-run base canary AND holds its same-run capture
+        # (admit_change, ci_gate) names the row here. A bare document can never name itself trusted.
+        if v.get("id") in trusted_rows and "base_canary" in v:
+            continue
         ref = v.get("output_ref")
         if not isinstance(ref, str) or not repo_relative(ref):
             c.add("CANARY_CLAIM_WITHOUT_COMMITTED_EVIDENCE",
@@ -1119,14 +1124,15 @@ def check_receipt(doc: dict, schema: dict, disabled=frozenset(), arm_definition=
 
 
 # -------------------------------------------------------------------------------- dispatch
-def classify(doc, gschema=None, rschema=None, disabled=frozenset(), arm_definition=None) -> dict:
+def classify(doc, gschema=None, rschema=None, disabled=frozenset(), arm_definition=None,
+             trusted_rows=frozenset()) -> dict:
     gschema = gschema or load_schema(GRAPH_SCHEMA_PATH)
     rschema = rschema or load_schema(RECEIPT_SCHEMA_PATH)
     if not isinstance(doc, dict):
         return {"verdict": "violation", "kind": "unknown", "findings": [{"code": "UNREADABLE", "detail": "document is not an object"}]}
     s = doc.get("schema")
     if s == rschema["document_schema_name"] or (isinstance(s, str) and s.startswith("ChangeAdmissionReceipt")) or "impact_set" in doc:
-        findings, kind = check_receipt(doc, rschema, disabled, arm_definition), "receipt"
+        findings, kind = check_receipt(doc, rschema, disabled, arm_definition, trusted_rows), "receipt"
     else:
         findings, kind = check_graph(doc, gschema, disabled), "graph"
     codes = sorted({f["code"] for f in findings})

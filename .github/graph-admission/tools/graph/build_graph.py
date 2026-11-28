@@ -75,12 +75,15 @@ import fixture_contracts
 import native_projection  # noqa: E402
 import source_input_contract  # noqa: E402
 
-VERSION = "1.0.7"  # Operational config hash-bound (semantics unmeasured); bounded Go package/import/test extractor.
+VERSION = "1.0.8"  # program_decision nodes and their literal-path citations; operational config hash-bound; bounded Go extractor.
 BUILDER = "tools/graph/build_graph.py"
 EXTRACTORS = ["imports", "routes", "contracts", "prisma", "config", "reuse", "di", "queue", "tests",
               "http_client", "deployables", "docs", "work_items", "receipts", "rust", "python", "go"]
 EXTRACTORS.append("systemd")
 EXTRACTORS.append("trust_anchor")
+EXTRACTORS.append("program_decision")
+# A Program decision record, anchored at the repository root: fixture copies below other directories are not records.
+PROGRAM_DECISION_PATH_RE = re.compile(r"governance/decisions/DEC-AUP-[0-9]{4}\.json")
 # `.mts` / `.cts` are TypeScript's ESM / CommonJS module flavours. impact.py and verify.py have always
 # counted them as code (their CODE_EXTS), so a producer that did not left every such file — and every
 # `.d.mts` / `.d.cts` declaration — without a node, and a change to one was refused as UNKNOWN_NODE
@@ -171,9 +174,21 @@ TRUST_ANCHOR_EXPECTED = {
     "edges": [],
     "absent_nodes": ["trust_anchor_pin:.github/security/NOT-A-PIN.pin.json"],
 }
+PROGRAM_DECISION_FIXTURE_DIR = ROOT / "tools" / "graph" / "fixtures" / "program-decision" / "source"
+PROGRAM_DECISION_EXPECTED = {
+    "nodes": ["program_decision:governance/decisions/DEC-AUP-0050.json"],
+    "edges": [
+        ["document:docs/note.md", "documents", "program_decision:governance/decisions/DEC-AUP-0050.json", "deterministic"],
+        ["receipt:receipts/fixture-receipt.json", "verifies", "program_decision:governance/decisions/DEC-AUP-0050.json",
+         "deterministic"],
+    ],
+    "absent_nodes": ["program_decision:examples/governance/decisions/DEC-AUP-0050.json",
+                     "program_decision:governance/decisions/DEC-AUP-0050-draft.json"],
+}
 # extractors whose expectations live in a dedicated fixture rather than in the ts-mini EXPECTED.json
 DEDICATED_FIXTURE_EXTRACTORS = {"systemd": (SYSTEMD_SOURCE_FIXTURE_DIR, SYSTEMD_SOURCE_EXPECTED),
-                                "trust_anchor": (TRUST_ANCHOR_FIXTURE_DIR, TRUST_ANCHOR_EXPECTED)}
+                                "trust_anchor": (TRUST_ANCHOR_FIXTURE_DIR, TRUST_ANCHOR_EXPECTED),
+                                "program_decision": (PROGRAM_DECISION_FIXTURE_DIR, PROGRAM_DECISION_EXPECTED)}
 
 # AUP-GRAPH-006:gate3b (hole H7) — a directory that carries a `GraphAdmissionBundle/v1` manifest holds a
 # VENDORED copy of another repository's code. The files exist in this tree, so they get nodes; they are not
@@ -418,6 +433,32 @@ class Tree:
         return [p for p in self.paths if d in ("", ".") or p.startswith(d + "/")]
 
 
+REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+
+
+def tree_entry_mode(tree: Tree, path: str) -> str | None:
+    """The tree-entry mode recorded for `path`, or None when the tree holds no entry or established no mode.
+
+    The bytes of an entry do not say what it is: a symlink's blob is its link text, a gitlink may have no bytes at all.
+    """
+    entry = tree.meta.get("file_entries", {}).get(path, {})
+    mode = entry.get("mode", tree.meta.get("file_modes", {}).get(path))
+    return mode if mode is not None else tree.meta.get("special_entries", {}).get(path)
+
+
+def tree_has_directory(tree: Tree, path: str) -> bool:
+    """Whether `path` is a directory, decided from tree entries and not from loaded bytes.
+
+    A directory may hold nothing with bytes (a gitlink whose object is absent) or no file at all (an empty subtree),
+    and the recursive file listing shows neither the directory itself nor an empty one.
+    """
+    if path in tree.meta.get("directories", ()):
+        return True
+    prefix = path + "/"
+    named = (*tree.meta.get("file_modes", {}), *tree.meta.get("special_entries", {}))
+    return any(entry.startswith(prefix) for entry in named) or bool(tree.under(path))
+
+
 def vendored_bundle_roots(tree: Tree) -> dict[str, dict]:
     """{root directory ('' = repo root) → {owner, manifest, program_ref}} for every vendored bundle in the tree.
 
@@ -497,6 +538,10 @@ def load_tree_git(repo: Path, rev: str, subdir: str) -> Tree:
         mode, obj_type, oid = info.split()
         if p.startswith(prefix):
             meta["file_entries"][p[len(prefix):]] = {"mode": mode, "type": obj_type, "oid": oid}
+    # Directory entries, kept apart from the file tables above; `-d` also reports gitlinks, which are not directories.
+    trees = git(["ls-tree", "-r", "-d", "-z", commit], repo)
+    meta["directories"] = {p[len(prefix):]: info.split()[2] for entry in trees.split("\0") if "\t" in entry
+                           for info, p in [entry.split("\t", 1)] if info.split()[1] == "tree" and p.startswith(prefix)}
     meta["source_tree_oid"] = git(["rev-parse", f"{commit}^{{tree}}"], repo).strip()
     return Tree(files, meta)
 
@@ -508,10 +553,19 @@ def load_tree_worktree(root: Path) -> Tree:
     commit = git(["rev-parse", "HEAD"], top).strip()
     listing = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], root)
     files: dict[str, bytes] = {}
+    # Symlinks (dangling ones included) and gitlinks; kept apart from file_modes, which other extractors read.
+    indexed = git(["ls-files", "-z", "--stage", "--", "."], root)
+    special = {path: "160000" for info, path in (e.split("\t", 1) for e in indexed.split("\0") if e)
+               if info.startswith("160000 ")}
+    directories: list[str] = []
     for n in listing.split("\0"):
         if not n:
             continue
         p = root / n
+        if p.is_symlink():
+            special[n] = "120000"
+        elif p.is_dir() and n not in special:
+            directories.append(n)  # an indexed file that the worktree has replaced with a directory
         if p.is_file():
             files[n] = p.read_bytes()
     dirty = bool(git(["status", "--porcelain", "--", "."], root).strip())
@@ -519,6 +573,8 @@ def load_tree_worktree(root: Path) -> Tree:
             "subdir": rel or None, "rev": "HEAD"}
     meta["file_modes"] = {p: "100755" if (root / p).stat().st_mode & 0o111 else "100644"
                           for p in files if not (root / p).is_symlink()}
+    meta["special_entries"] = dict(sorted(special.items()))
+    meta["directories"] = dict.fromkeys(sorted(directories), "-")  # no tree object for a worktree directory
     meta["file_entries"] = {}
     meta["source_tree_oid"] = None
     return Tree(files, meta)
@@ -1037,6 +1093,30 @@ class Builder:
                       "sha256": hashlib.sha256(data).hexdigest(), "bound": bool(source_ok)}
             self.g.node("trust_anchor_pin:" + path, "trust_anchor_pin", sha_bytes(data), path=path,
                         attrs={"source_origin": origin, "schema": doc["schema"]})
+
+    def x_program_decision(self):
+        """A `governance/decisions/DEC-AUP-NNNN.json` record is a covered node (`program_decision`), so a change to it carries
+        a verdict row (program_decision_schema) instead of an empty impact set. Emitted by PATH, never by content: a
+        malformed record must reach its verifier and be `failed`, not disappear from the graph. The same holds for an
+        entry that is not a regular file, including one without bytes (a gitlink whose object is absent), and for a
+        DIRECTORY at a reserved decision path, whatever it holds (nothing at all included)."""
+        entries = {*self.tree.paths, *self.tree.meta.get("file_modes", {}), *self.tree.meta.get("special_entries", {})}
+        directories = {*self.tree.meta.get("directories", {}),
+                       *(str(parent) for entry in entries if entry.startswith("governance/decisions/")
+                         for parent in Path(entry).parents)}
+        for path in sorted(entries | directories):
+            if not PROGRAM_DECISION_PATH_RE.fullmatch(path):
+                continue
+            if path in self.tree.files:
+                self.g.node("program_decision:" + path, "program_decision", sha_bytes(self.tree.files[path]), path=path)
+            else:  # every node needs a hash: with no bytes, it is the hash of the entry's own description
+                mode = tree_entry_mode(self.tree, path)
+                oid = self.tree.meta.get("file_entries", {}).get(path, {}).get("oid", "-")
+                if mode is None:  # a directory; its tree object id makes a changed directory a changed node
+                    mode, oid = "040000", self.tree.meta.get("directories", {}).get(path, "-")
+                entry = f"tree-entry {mode} {oid}"
+                self.g.node("program_decision:" + path, "program_decision", sha_bytes(entry.encode()), path=path,
+                            attrs={"entry_without_bytes": entry})
 
     def x_systemd(self):
         """Extract byte-bound service/timer declarations; never resolve a runtime or host path."""
@@ -2247,7 +2327,7 @@ class Builder:
         out = []
         for m in re.finditer(r"(?<![\w@/])((?:[\w.-]+/)+[\w.-]+\.(?:ts|tsx|js|mjs|cjs|json|prisma|md|yaml|yml|sh|py))\b", text):
             p = norm_path(m.group(1))
-            for nid in (f"code_unit:{p}", f"document:{p}", f"receipt:{p}"):
+            for nid in (f"code_unit:{p}", f"document:{p}", f"receipt:{p}", f"program_decision:{p}"):
                 if nid in self.g.nodes:
                     out.append((nid, "explicit-path"))
         for m in re.finditer(r"\b(GET|POST|PUT|PATCH|DELETE)\s+(/[\w/:{}.$-]+)", text):
@@ -2336,7 +2416,9 @@ class Builder:
         order = [("contracts", self.x_contracts), ("routes", self.x_routes), ("prisma", self.x_prisma), ("imports", self.x_imports),
                  ("config", self.x_config), ("reuse", self.x_reuse), ("di", self.x_di), ("queue", self.x_queue), ("tests", self.x_tests),
                  ("http_client", self.x_http_client), ("deployables", self.x_deployables), ("rust", self.x_rust),
-                 ("python", self.x_python), ("go", self.x_go), ("docs", self.x_docs), ("work_items", self.x_work_items),
+                 ("python", self.x_python), ("go", self.x_go),
+                 ("program_decision", self.x_program_decision),  # before docs/receipts: they cite it by path
+                 ("docs", self.x_docs), ("work_items", self.x_work_items),
                  ("receipts", self.x_receipts), ("systemd", self.x_systemd),
                  ("trust_anchor", self.x_trust_anchor)]
         for name, fn in order:
@@ -2572,6 +2654,16 @@ def selftest(receipt_out: Path | None, pilot: Path | None, pilot_graph_out: Path
     check("trust-anchor fixture: the pin with the trust-anchor schema is a node, the other pin-like file is not, graph schema conformant",
           not ta_missing and not ta_present and ta_classification["verdict"] == "conformant",
           missing=ta_missing, unexpected=ta_present, schema=ta_classification["verdict"])
+    pd_graph = build(PROGRAM_DECISION_FIXTURE_DIR, worktree=True, built_at=FIXED_BUILT_AT)
+    pd_nodes = {node["id"] for node in pd_graph["nodes"] if node["type"] == "program_decision"}
+    pd_edges = {(e["from"], e["type"], e["to"], e["provenance"]) for e in pd_graph["edges"]}
+    pd_missing = (["node " + n for n in PROGRAM_DECISION_EXPECTED["nodes"] if n not in pd_nodes]
+                  + ["edge " + str(e) for e in PROGRAM_DECISION_EXPECTED["edges"] if tuple(e) not in pd_edges])
+    pd_present = [n for n in PROGRAM_DECISION_EXPECTED["absent_nodes"] if n in pd_nodes]
+    pd_classification = _classify(pd_graph, ignore_dirty=True)
+    check("program-decision fixture: the root register record is a node with its literal-path citations, look-alikes are not, graph schema conformant",
+          not pd_missing and not pd_present and pd_classification["verdict"] == "conformant",
+          missing=pd_missing, unexpected=pd_present, schema=pd_classification["verdict"])
     psi = _provider_side_inferred(full)
     check("fixture: 0 inferred among provider-side contract/route edges (provides_route, implements_contract, consumes_contract→contract)", not psi, offending=psi[:5])
     cons = _consumer_route_bindings(full)

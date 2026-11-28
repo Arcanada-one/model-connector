@@ -62,6 +62,9 @@ BUNDLE_FILES = [
     # reusable workflow; callers need the same script inside the signed bundle.
     "tools/ci/retain_evidence.py",
     "governance/decisions/DEC-AUP-0167.md",
+    # program_decision_schema runs from the bundle: its checker and fixed schema must travel with it
+    "tools/governance/decision_schema_check.py",
+    "contracts/program-decision/program-decision.v1.json",
     "tools/graph/full_suite_ci.py",
     "tools/graph/shell_source.py",
     "tools/graph/shell_workflow.py",
@@ -122,6 +125,7 @@ BUNDLE_FILES = [
     # Found by importing every bundled module from a directory that contains nothing else — a
     # static import scan missed it, and so did testing one entry point by hand.
     "tools/graph/canary_evidence.py",
+    "tools/graph/base_canary.py",
     "tools/graph/environment_obligations.py",
     "tools/graph/environment_obligations.cjs",
     "tools/graph/package.json",
@@ -161,6 +165,7 @@ STAGE_USERPATH_SOURCE_FILES = (
     "tools/graph/build_graph.py",
     "tools/graph/impact.py",
     "tools/graph/verify.py",
+    "tools/graph/base_canary.py",
     "tools/graph/admit_change.py",
     "tools/graph/source_input_contract.py",
     "tools/graph/test_source_input_contract.py",
@@ -581,7 +586,12 @@ def rebuild_compatible_receipt_graph(repo: Path, receipt: dict) -> dict:
 # --------------------------------------------------------------------------------------- run
 def changed_files(repo: Path, base: str, head: str) -> list[str]:
     out = git(repo, "diff", "--name-only", f"{base}..{head}")
-    return [l for l in out.splitlines() if l]
+    paths = [l for l in out.splitlines() if l]
+    # A directory at a reserved decision path is not in git's list (an empty tree changes no path at all). Without it a
+    # change such as «empty tree beside README» reads as doc-only and is green without any receipt.
+    import impact  # sibling tool, reused as a library (bundled)
+    directories = [p for p in impact.Repo(repo).reserved_directory_changes(base, head) if p not in paths]
+    return sorted(paths + directories) if directories else paths
 
 
 def _dependency_manifest_predicate():
@@ -959,7 +969,7 @@ def validate_current_source_cli_outcome(outcome: object, root: Path, repo: Path,
                    "--graph", str(candidate_root / "base-graph.json"), "--out",
                    str(candidate_root / "receipt.json"), "--json", "--workdir",
                    str(candidate_root / "work"), "--verifier-out", str(candidate_root / "verifier-out"),
-                   "--phase-log", str(candidate_root / "phase.jsonl")],
+                   "--phase-log", str(candidate_root / "phase.jsonl"), "--run-base-canaries"],
     }
     explanation_path = candidate_root / "empty-impact-explanation.json"
     explanation_digest_path = candidate_root / "empty-impact-explanation.sha256"
@@ -3072,6 +3082,21 @@ MC_DEPENDENCY_SETUP_REVIEWED_RANGES = (
         ),
         "lock": "bce3c01f0de7dbbdf49d2ca596b99a78df25a0bf66e67992aac02e7a17c8f046",
     },
+    # DEC-AUP-0208 stage 2. MC #337 (effect 3.20.0 -> 3.22.5, GHSA-7589-6fvf-x4pw) on the
+    # post-#312 closure. The DEC-AUP-0203 Effect vector above starts only at the anchor.
+    {
+        "base_closure": (
+            "7baafd090fa8a5fa9fae99aada2f7cfe03e746b2e4956e00c402473e17fe7a04",
+            "5b16b57c28a66ad4fa300996202f4572889002fb18793d75e64e274a95b1d874",
+            "0dc664051285f21c6d40f6e40bcd2f902a8dc6799707f272074a1ae9ed81700a",
+        ),
+        "head_projection": "8e790f85442ba30f51a4c0f6ad1a64fae8874a4f3f6e746acd571f51433521a5",
+        "manifest_pair": (
+            "1430308f895fed65fed643822f8c45f7f636e2c56b31c9bc0777602381a76605",
+            "5b16b57c28a66ad4fa300996202f4572889002fb18793d75e64e274a95b1d874",
+        ),
+        "lock": "5861db277391164cf6442cf9246a0bc7bc613d518936f936f6f256d0ceb3fcfd",
+    },
 )
 MC_DEPENDENCY_SETUP_EXECUTABLES = ("scripts/graph-full-suite-isolated.sh", "scripts/graph-parity-setup.sh")
 MC_DEPENDENCY_SETUP_BATCH_PATHS = (
@@ -4066,7 +4091,19 @@ def cmd_run(a) -> int:
             schema_checker = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(schema_checker)
             receipt_schema = json.loads(receipt_schema_path.read_text(encoding="utf-8"))
-            schema_result = schema_checker.classify(candidate_doc, rschema=receipt_schema)
+            # A producer-run base canary is acceptable only where the same-run command capture is required
+            # (it is compared with these bytes just below, and a mismatch refuses).
+            trusted_rows = frozenset()
+            if candidate_source_outcome_required and isinstance(source_outcome, dict) and any(
+                    isinstance(row, dict) and "base_canary" in row for row in candidate_doc.get("verifiers") or []):
+                base_spec = importlib.util.spec_from_file_location(
+                    "_ci_gate_candidate_base_canary", tools / "tools/graph/base_canary.py")
+                if base_spec is None or base_spec.loader is None:
+                    raise ValueError("the pinned base-canary checker is unavailable")
+                base_checker = importlib.util.module_from_spec(base_spec)
+                base_spec.loader.exec_module(base_checker)
+                trusted_rows = frozenset(base_checker.judge_receipt(repo, base, head, candidate_doc)[0])
+            schema_result = schema_checker.classify(candidate_doc, rschema=receipt_schema, trusted_rows=trusted_rows)
             if schema_result.get("verdict") != "conformant":
                 codes = ", ".join(schema_result.get("codes") or [])
                 raise ValueError("candidate receipt violates its pinned schema: " + (codes or "unspecified violation"))

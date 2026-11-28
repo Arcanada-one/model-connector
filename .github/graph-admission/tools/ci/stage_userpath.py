@@ -29,6 +29,7 @@ SOURCE_FILES = (
     "tools/graph/build_graph.py",
     "tools/graph/impact.py",
     "tools/graph/verify.py",
+    "tools/graph/base_canary.py",
     "tools/graph/admit_change.py",
     "tools/graph/source_input_contract.py",
     "tools/graph/test_source_input_contract.py",
@@ -140,7 +141,7 @@ def candidate_cli_outcome(repo: Path, repo_name: str, base: str, head: str,
                    "--graph", str(candidate_root / "base-graph.json"), "--out",
                    str(candidate_root / "receipt.json"), "--json", "--workdir",
                    str(candidate_root / "work"), "--verifier-out", str(candidate_root / "verifier-out"),
-                   "--phase-log", str(candidate_root / "phase.jsonl")],
+                   "--phase-log", str(candidate_root / "phase.jsonl"), "--run-base-canaries"],
     }
     explanation_path = candidate_root / "empty-impact-explanation.json"
     explanation_digest_path = candidate_root / "empty-impact-explanation.sha256"
