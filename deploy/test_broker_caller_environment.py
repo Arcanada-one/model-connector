@@ -1,4 +1,4 @@
-"""Bounded caller-owned PATH negatives; no installer, daemon or service effects."""
+"""Isolated broker caller controls without daemon or service effects."""
 import base64
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -7,11 +7,13 @@ import re
 import ssl
 import subprocess
 import tempfile
+from textwrap import dedent
 from threading import Thread
 import unittest
 
 
 HERE = Path(__file__).resolve().parent
+WORKFLOW = HERE.parent / '.github/workflows/ci.yml'
 
 
 class CallerEnvironment(unittest.TestCase):
@@ -45,15 +47,54 @@ class CallerEnvironment(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), '/usr/sbin:/usr/bin:/sbin:/bin')
         self.assertIn('readonly variable', result.stderr)
 
-    def test_workflow_run_bodies_use_shell_variables_for_credentials(self):
-        workflow = (HERE.parent / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+    def workflow_run_bodies(self):
+        workflow = WORKFLOW.read_text(encoding='utf-8')
         bodies = re.findall(r'^        (?:- )?run: ([^\n]*\n(?:^          .*\n|^\n)*)',
                             workflow, re.M)
         sync = [body for body in bodies if 'model-connector sync "$GITHUB_SHA"' in body]
         self.assertEqual(len(sync), 1)
-        self.assertIn('"$GH_TOKEN"', sync[0])
-        self.assertNotRegex('\n'.join(bodies), r'\$\{\{\s*secrets(?:\.|\[)')
-        self.assertNotRegex(sync[0], r'\$\{\{\s*(?:env|steps)(?:\.|\[)')
+        marker, script = sync[0].split('\n', 1)
+        self.assertEqual(marker, '|')
+        return bodies, dedent(script)
+
+    def test_workflow_run_bodies_use_shell_variables_for_credentials(self):
+        bodies, sync = self.workflow_run_bodies()
+        rendered_bodies = '\n'.join(bodies)
+        self.assertIn('"$GH_TOKEN"', sync)
+        self.assertNotRegex(rendered_bodies, r'\$\{\{\s*secrets(?:\.|\[)')
+        self.assertNotRegex(rendered_bodies,
+                            r"""\$\{\{\s*github(?:\.token\b|\[\s*['"]token['"]\s*\])""")
+        self.assertNotRegex(sync, r'\$\{\{\s*(?:env|steps)(?:\.|\[)')
+
+    def test_workflow_sync_sends_credential_only_on_stdin(self):
+        _, script = self.workflow_run_bodies()
+        token = 'dummy-workflow-credential-fixture'
+        sha = 'a' * 40
+        with tempfile.TemporaryDirectory(prefix='broker-workflow-') as directory:
+            sudo = Path(directory) / 'sudo'
+            sudo.write_text(
+                '#!/usr/bin/python3\n'
+                'import sys\n'
+                'from pathlib import Path\n'
+                'environment = Path("/proc/self/environ").read_bytes()\n'
+                'assert b"GH_TOKEN=" not in environment\n'
+                f'assert {token.encode()!r} not in environment\n'
+                f'assert sys.argv[1:] == ["-n", "/usr/local/sbin/arcanada-compose-broker", '
+                f'"model-connector", "sync", {sha!r}]\n'
+                f'assert sys.stdin.buffer.read() == {token.encode()!r}\n'
+                'print("synthetic broker reached")\n',
+                encoding='utf-8')
+            sudo.chmod(0o700)
+            result = subprocess.run(
+                ['/bin/bash', '-a', '-x', '-c', script],
+                env={'PATH': directory + ':/usr/bin:/bin', 'LC_ALL': 'C',
+                     'GH_TOKEN': token, 'GITHUB_SHA': sha,
+                     'broker_git_credential': 'inherited-placeholder'},
+                capture_output=True, text=True, timeout=5)
+
+        self.assertNotIn(token, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'synthetic broker reached')
 
     def test_authenticated_fetch_keeps_credential_out_of_git_child(self):
         token = 'dummy-broker-credential-fixture'

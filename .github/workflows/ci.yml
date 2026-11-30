@@ -573,8 +573,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set +x
+          set +a
           set -euo pipefail
-          printf '%s' "$GH_TOKEN" |
+          unset broker_git_credential
+          broker_git_credential="$GH_TOKEN"
+          unset GH_TOKEN
+          printf '%s' "$broker_git_credential" |
             sudo -n /usr/local/sbin/arcanada-compose-broker model-connector sync "$GITHUB_SHA"
 
       - name: Deploy (build, migrate, assert)
