@@ -698,51 +698,6 @@ expect_fail contract_place_api_has_no_registry_login contract-place-api registry
 expect_message contract_place_api_has_no_registry_login \
   'may not establish a registry credential: contract-place-api'
 
-# doc-md-html (Conversion Arcana): fixed checkout, pinned compose project, a root-owned env file
-# installed beside the root-level compose file, and the broker-derived build SHA. No deploy script,
-# no registry credential.
-dmh_checkout="${state_root}/doc-md-html"
-mkdir -p "$dmh_checkout"
-git -C "$dmh_checkout" init -q
-git -C "$dmh_checkout" -c user.email=t@example.invalid -c user.name=t \
-  commit -q --allow-empty -m 'fixture doc-md-html head'
-dmh_head="$(git -C "$dmh_checkout" rev-parse HEAD)"
-printf '%s\n' 'services: {api: {}}' >"${dmh_checkout}/docker-compose.arcanada.yml"
-printf '%s\n' 'API_KEYS=fixture:0000000000000000000000000000000000000000000000000000000000000000' \
-  >"${env_root}/doc-md-html.env"
-: >"$fake_docker_log"
-expect_pass doc_md_html_up_uses_fixed_project doc-md-html up
-grep -Fq "compose -p doc-md-html -f ${dmh_checkout}/docker-compose.arcanada.yml up -d" \
-  "$fake_docker_log" || { echo 'FAIL: doc-md-html compose project or path drifted' >&2; exit 1; }
-grep -Fxq "BUILD_SHA=${dmh_head}" "$fake_docker_log" || {
-  echo 'FAIL: doc-md-html build SHA did not come from broker checkout HEAD' >&2
-  exit 1
-}
-check_env_placement doc_md_html_env_installed_at_checkout_root doc-md-html \
-  "${dmh_checkout}/.env" "${dmh_checkout}/docker/.env"
-grep -Fq 'API_KEYS=fixture:' "${dmh_checkout}/.env"
-expect_pass doc_md_html_freshness_inspects_the_pinned_container doc-md-html freshness
-grep -Fq 'inspect doc-md-html-api --format {{.Created}}' "$fake_docker_log" || {
-  echo 'FAIL: doc-md-html freshness inspected an unexpected container' >&2
-  cat "$fake_docker_log" >&2
-  exit 1
-}
-expect_message doc_md_html_freshness_inspects_the_pinned_container \
-  'BROKER_FRESHNESS_PASS service=doc-md-html'
-# verify, rollback and smoke have no recipe for this service and must say so.
-expect_fail doc_md_html_verify_refuses doc-md-html verify
-expect_message doc_md_html_verify_refuses 'service has no verify script: doc-md-html'
-expect_fail doc_md_html_rollback_refuses doc-md-html rollback
-expect_message doc_md_html_rollback_refuses 'service has no rollback recipe: doc-md-html'
-expect_fail doc_md_html_smoke_refuses doc-md-html smoke
-expect_message doc_md_html_smoke_refuses 'service has no smoke check: doc-md-html'
-expect_fail doc_md_html_has_no_root_script doc-md-html run-deploy
-expect_message doc_md_html_has_no_root_script \
-  'service has no deploy script: doc-md-html'
-expect_fail doc_md_html_has_no_registry_login doc-md-html registry-login Arcanada
-expect_message doc_md_html_has_no_registry_login \
-  'may not establish a registry credential: doc-md-html'
-
 # kc-corpus-scrutator (KB-CONS-02): fixed project and compose path, root-owned env installed beside the
 # compose file, broker-derived BUILD_SHA, a rendered-config contract before build/up, and a closed action set.
 kcc_checkout="${state_root}/kc-corpus-scrutator"
@@ -1783,78 +1738,194 @@ tb_fail talo_env_get_has_no_row 'service exposes no environment keys: talomnia-b
 tb_fail talo_aggregate_readback_refused 'service has no aggregate readback: talomnia-backend' '' talomnia-backend aggregate-readback
 tb_fail talo_unknown_action_refused 'unknown action: not-an-action' '' talomnia-backend not-an-action
 
-# Isolate the actual service dispatch and approval functions. Existing sync,
-# build and Docker boundaries are stubbed, with no host or registry access.
-dm_root="$fixture_dir/doc-md"
-mkdir -m 0755 "$dm_root"
-dm_test="$fixture_dir/doc-md-broker"
+# Exercise the exact conversion dispatch against isolated process and service state.
+conversion_fixture="$fixture_dir/conversion"
+mkdir -m 0700 "$conversion_fixture"
+mkdir -m 0755 "$conversion_fixture/state" "$conversion_fixture/state/fixture-conversion-source"
+mkdir -m 0755 "$conversion_fixture/state/fixture-conversion-source/.git"
+touch "$conversion_fixture/state/fixture-conversion-source/docker-compose.arcanada.yml"
+mkdir -m 0700 "$conversion_fixture/env"
+printf '%s\n' https://github.com/Arcanada-one/fixture-conversion-source >"$conversion_fixture/env/document-conversion.source"
+chmod 0600 "$conversion_fixture/env/document-conversion.source"
+conversion_test="$conversion_fixture/broker"
+cat >"$conversion_fixture/git" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  -C) [[ ! -v conversion_token && ! -v GIT_CONFIG_GLOBAL && "$3" == merge-base ]]; exit ;;
+esac
+[[ ! -v conversion_token && ! -v GIT_CONFIG_VALUE_0 && ! -v GIT_CONFIG_PARAMETERS ]]
+[[ "$GIT_CONFIG_GLOBAL" =~ ^/proc/self/fd/[0-9]+$ ]]
+[[ "$(stat -Lc %a "$GIT_CONFIG_GLOBAL")" == 600 ]]
+[[ "$(readlink "$GIT_CONFIG_GLOBAL")" == *' (deleted)' ]]
+[[ "$*" != *synthetic-conversion-fixture-token* && "$*" == *http.followRedirects=false* ]]
+last="${*: -2:1}"
+[[ "$last" == https://github.com/Arcanada-one/fixture-conversion-source ]]
+expected="$(printf 'x-access-token:%s' synthetic-conversion-fixture-token | base64 -w0)"
+observed="$(/usr/bin/git config --file "$GIT_CONFIG_GLOBAL" --get-urlmatch http.extraHeader "$last")"
+[[ "$observed" == "Authorization: Basic $expected" ]]
+state="${0%/*}/state"
+[[ ! -e "$state/git-unavailable" ]] || exit 1
+printf '%s\trefs/heads/main\n' "$(<"$state/tip")"
+STUB
+chmod 0700 "$conversion_fixture/git"
 sed \
   -e '/^main "\$@"$/d' \
-  -e "s#^readonly STATE_ROOT=.*#readonly STATE_ROOT='$dm_root'#" \
+  -e "s#^readonly STATE_ROOT=.*#readonly STATE_ROOT='$conversion_fixture/state'#" \
+  -e "s#^readonly ENV_ROOT=.*#readonly ENV_ROOT='$conversion_fixture/env'#" \
+  -e "s#^readonly GIT=.*#readonly GIT='$conversion_fixture/git'#" \
   -e "s/0:755/$(id -u):755/g; s/0:700/$(id -u):700/g; s/0:600/$(id -u):600/g" \
   -e 's/"$EUID" == 0/"$EUID" == '"$(id -u)"'/' \
-  "$subject" >"$dm_test"
-cat >>"$dm_test" <<'SH'
+  -e "s/ == 0 ]] ||/ == $(id -u) ]] ||/" \
+  "$subject" >"$conversion_test"
+cat >>"$conversion_test" <<'STUB'
+fake_docker() {
+  bash -c '[[ ! -v conversion_token && ! -v GIT_CONFIG_GLOBAL ]]' || die 'credential escaped Git transport'
+  case "$1 $2" in
+    'image tag')
+      if [[ "$4" == *:recovery-"${3#sha256:}" ]]; then
+        printf '%s' "$3" >"$STATE_ROOT/retained"
+      else
+        printf '%s' "$3" >"$STATE_ROOT/latest"
+      fi ;;
+    'image inspect')
+      [[ "$3" == "fixture-conversion-source-api:recovery-$(sed 's/^sha256://' "$STATE_ROOT/retained")" ]]
+      cat "$STATE_ROOT/retained" ;;
+    'compose -p') conversion_fixture_start "$@" ;;
+    *) die 'bad Docker fixture arguments' ;;
+  esac
+}
+conversion_fixture_start() {
+  [[ "$*" == "compose
+-p
+fixture-conversion-source
+-f
+$STATE_ROOT/fixture-conversion-source/docker-compose.arcanada.yml
+up
+-d
+--force-recreate
+--no-build
+--pull
+never" ]] || die 'unexpected conversion Compose invocation'
+  set -- "$BUILD_SHA"
+  printf '%s\n' "$1" >>"$STATE_ROOT/starts"
+  cat "$STATE_ROOT/latest" >"$STATE_ROOT/running"
+  if [[ "$1" == "$TEST_MAIN" && -e "$STATE_ROOT/bad-release" ]] ||
+     [[ "$1" == "$TEST_OLD" && -e "$STATE_ROOT/bad-recovery" ]]; then
+    printf '%s' "$TEST_WRONG" >"$STATE_ROOT/served"
+  else
+    printf '%s' "$1" >"$STATE_ROOT/served"
+  fi
+}
+# Production has a fixed binary. The test substitutes it only in this process.
 cmd_sync() {
-  [[ "$1" == doc-md-html && "$2" == "$TEST_MAIN" && "${3:-}" == current ]] || die 'fixture tip changed'
-  IFS= read -r input
-  [[ "$input" == synthetic-input ]] || die 'fixture stdin missing'
-  printf '%s\n' "$2" >"$STATE_ROOT/checkout"
+  [[ "$1" == document-conversion && "$3" == current ]] || die 'unexpected sync'
+  [[ "$(env_path "$1")" == "$ENV_ROOT/fixture-conversion-source.env" ]] || die 'unexpected conversion env path'
+  printf '%s' "$2" >"$STATE_ROOT/checkout"
 }
-cmd_build() { echo build >>"$STATE_ROOT/calls"; }
-cmd_up() {
-  [[ "$*" == $'doc-md-html\n--no-build\n--pull\nnever' ]] || die 'unexpected activation arguments'
-  echo up >>"$STATE_ROOT/calls"
+cmd_build() {
+  [[ ! -v GIT_CONFIG_GLOBAL ]]
+  printf '%s' "$TEST_IMAGE" >"$STATE_ROOT/latest"
+  if [[ -e "$STATE_ROOT/advance-while-building" ]]; then
+    printf '%s' "$TEST_OLD" >"$STATE_ROOT/tip"
+  fi
 }
+sync_verified_checkout() { printf '%s' "$2" >"$STATE_ROOT/checkout"; }
 require_clean_tracked_state() { [[ ! -f "$STATE_ROOT/dirty" ]] || die 'fixture drift'; }
 head_sha() { cat "$STATE_ROOT/checkout"; }
-doc_md_image_id() { printf '%s\n' "$TEST_IMAGE"; }
+conversion_image_id() { cat "$STATE_ROOT/latest"; }
+conversion_running_image() { cat "$STATE_ROOT/running"; }
+conversion_served_sha() { cat "$STATE_ROOT/served"; }
+sleep() { :; }
 main "$@"
-SH
-export TEST_MAIN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-dm_old=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-export TEST_IMAGE=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-dm_call() {
-  local caller="$1"; shift
-  SUDO_USER="$caller" SUDO_UID=0 bash "$dm_test" doc-md-html "$@"
-}
-dm_refuse() {
-  local expected="$1"; shift
-  if dm_call "$@" >"$fixture_dir/doc-md.out" 2>&1; then
-    echo "FAIL doc-md unexpectedly accepted $*"; exit 1
-  fi
-  grep -Fqx "arcanada-compose-broker: $expected" "$fixture_dir/doc-md.out"
-}
-dm_prepare() { dm_call root prepare-current "$1" "$2" <<<synthetic-input; }
+STUB
+sed -i 's|^readonly DOCKER=.*|readonly DOCKER=fake_docker|' "$conversion_test"
 
-[[ "$(dm_call ci-runner-deploy current-status "$TEST_MAIN" 101.1)" == 'DOC_MD_CURRENT_V1 pending' ]]
-dm_refuse 'direct Root operation required' ci-runner-deploy prepare-current "$TEST_MAIN" 101.1
-dm_refuse 'direct Root operation required' ci-runner-deploy up
-dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
-dm_refuse 'fixture tip changed' root prepare-current "$dm_old" 101.1
-dm_prepare "$TEST_MAIN" 101.1
-[[ "$(dm_call ci-runner-deploy current-status "$TEST_MAIN" 101.1)" == 'DOC_MD_CURRENT_V1 ready' ]]
-dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$TEST_MAIN" 101.2
-dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$dm_old" 101.1
-dm_refuse 'dedicated deploy runner required' ci-runner activate-current "$TEST_MAIN" 101.1
-TEST_IMAGE=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
-  dm_refuse 'prepared image changed' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
-printf '%s\n' "$dm_old" >"$dm_root/checkout"
-dm_refuse 'prepared checkout changed' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
-printf '%s\n' "$TEST_MAIN" >"$dm_root/checkout"
-touch "$dm_root/dirty"
-dm_refuse 'fixture drift' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
-rm -- "$dm_root/dirty"
+export TEST_MAIN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export TEST_OLD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+export TEST_WRONG=cccccccccccccccccccccccccccccccccccccccc
+export TEST_IMAGE=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+old_image=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+export TEST_CONVERSION_STATE="$conversion_fixture/state"
+approval_root="$TEST_CONVERSION_STATE/.document-conversion"
+conversion_call() {
+  local caller="$1"; shift
+  SUDO_USER="$caller" SUDO_UID=0 bash "$conversion_test" document-conversion "$@"
+}
+conversion_refuse() {
+  local expected="$1"; shift
+  if conversion_call "$@" >"$conversion_fixture/refusal" 2>&1; then
+    echo "FAIL conversion operation unexpectedly accepted"; exit 1
+  fi
+  grep -Fqx "arcanada-compose-broker: $expected" "$conversion_fixture/refusal"
+}
+prepare_conversion() {
+  conversion_call root prepare-current "$TEST_MAIN" "$1" <<<synthetic-conversion-fixture-token
+}
+activate_conversion() {
+  conversion_call ci-runner-conversion activate-current "$TEST_MAIN" "$1" <<<synthetic-conversion-fixture-token
+}
+reject_activation() {
+  conversion_refuse "$1" ci-runner-conversion activate-current "$TEST_MAIN" "$2" <<<synthetic-conversion-fixture-token
+}
+seed_predecessor() {
+  printf '%s' "$TEST_MAIN" >"$TEST_CONVERSION_STATE/tip"
+  printf '%s' "$TEST_OLD" >"$TEST_CONVERSION_STATE/served"
+  printf '%s' "$old_image" >"$TEST_CONVERSION_STATE/running"
+}
+
+[[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V2 disabled' ]]
+conversion_refuse 'conversion deployment disabled' root prepare-current "$TEST_MAIN" 101.1
+conversion_refuse 'dedicated conversion runner required' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+conversion_refuse 'direct Root operation required' ci-runner-conversion prepare-current "$TEST_MAIN" 101.1
+conversion_refuse 'direct Root operation required' ci-runner-conversion recover-current
+if SUDO_USER=ci-runner-conversion bash "$conversion_test" model-connector ps >"$conversion_fixture/other" 2>&1; then
+  echo 'FAIL conversion runner reached another service'; exit 1
+fi
+grep -Fq 'conversion runner is service-scoped' "$conversion_fixture/other"
+printf '1\n' >"$approval_root/enabled"
+chmod 0600 "$approval_root/enabled"
+seed_predecessor
+touch "$TEST_CONVERSION_STATE/advance-while-building"
+conversion_refuse 'conversion request no longer matches live main' root prepare-current "$TEST_MAIN" 101.1 \
+  <<<synthetic-conversion-fixture-token
+[[ ! -e "$approval_root/approval" ]]
+rm -- "$TEST_CONVERSION_STATE/advance-while-building"
+seed_predecessor
+prepare_conversion 101.1
+[[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V2 ready' ]]
+reject_activation 'no current conversion approval' 101.2
+[[ ! -e "$TEST_CONVERSION_STATE/starts" ]]
+printf '%s' "$TEST_OLD" >"$TEST_CONVERSION_STATE/tip"
+reject_activation 'conversion request no longer matches live main' 101.1
+seed_predecessor
+touch "$TEST_CONVERSION_STATE/git-unavailable"
+reject_activation 'could not verify live conversion main' 101.1
+rm -- "$TEST_CONVERSION_STATE/git-unavailable"
+[[ ! -e "$TEST_CONVERSION_STATE/starts" ]]
 (
   flock -n 9
-  dm_refuse 'another deployment operation holds the lock' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
-) 9>"$dm_root/.doc-md-html-deploy/lock"
-dm_call ci-runner-deploy activate-current "$TEST_MAIN" 101.1
-dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
-dm_prepare "$TEST_MAIN" 101.2
-printf '%s %s %s %s\n' "$TEST_MAIN" 101.2 1 "$TEST_IMAGE" >"$dm_root/.doc-md-html-deploy/approval"
-dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$TEST_MAIN" 101.2
-chmod 0644 "$dm_root/.doc-md-html-deploy/approval"
-dm_refuse 'cannot read deployment authorization' ci-runner-deploy current-status "$TEST_MAIN" 101.2
-[[ "$(grep -cx up "$dm_root/calls")" == 1 ]]
-echo 'PASS doc-md revision-bound preparation and one-use activation fixtures'
+  reject_activation 'another conversion operation holds the lock' 101.1
+  conversion_refuse 'another conversion operation holds the lock' root recover-current
+) 9>"$approval_root/lock"
+activate_conversion 101.1
+reject_activation 'no current conversion approval' 101.1
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_MAIN" ]]
+conversion_call root recover-current
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
+[[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+[[ ! -e "$approval_root/recovery" ]]
+
+prepare_conversion 101.2
+touch "$TEST_CONVERSION_STATE/bad-release" "$TEST_CONVERSION_STATE/bad-recovery"
+reject_activation 'conversion deployment failed and recovery was not verified' 101.2
+[[ "$(<"$approval_root/recovery")" == "pending $TEST_OLD $old_image" ]]
+conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.3 \
+  <<<synthetic-conversion-fixture-token
+rm -- "$TEST_CONVERSION_STATE/bad-recovery"
+conversion_call root recover-current
+[[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
+[[ ! -e "$approval_root/recovery" ]]
+[[ -z "$(find "$approval_root" -maxdepth 1 -name '.git.*' -print -quit)" ]]
+echo 'PASS conversion approval, scoped transport, freshness and verified recovery fixtures'
