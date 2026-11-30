@@ -25,8 +25,12 @@ the root-owned mode-0600 `migration-approved` file under the broker's
 leaves the schema state uncertain. Establish compatibility before removing
 the schema-uncertain marker or attempting restoration. Recover only with the
 direct-root `model-connector recover-current` operation. It restores the
-captured images and checkout without building or pulling and verifies the
-running IDs, served SHA and runtime settings before clearing the pending record.
+captured images and checkout without building or pulling. Before clearing the
+pending record, it verifies the running IDs, served SHA and runtime settings,
+requires Prisma migration status to succeed in the restored predecessor, and
+checks the running IDs and SHA again. A failed schema check keeps the pending
+record even if the image and liveness checks pass. This applies to automatic
+and direct-root recovery, including after an approved migration.
 
 Keep the enable variable off until the exact installed broker has been
 verified with an authorized rehearsal. Record the deployment SHA, image IDs,

@@ -1419,7 +1419,11 @@ mc_main_tip() {
 mc_compose() {
   local override="$1"
   shift
-  (cd "$mc_checkout" && "$DOCKER" compose -p model-connector     -f docker-compose.yml -f docker-compose.codex.yml -f "$override" "$@")
+  local -a files=(-f docker-compose.yml -f docker-compose.codex.yml)
+  if [[ -n "$override" ]]; then
+    files+=(-f "$override")
+  fi
+  (cd "$mc_checkout" && "$DOCKER" compose -p model-connector "${files[@]}" "$@")
 }
 
 mc_known_services() {
@@ -1484,6 +1488,10 @@ mc_runtime_settings() {
      test -n "$BILLING_ENFORCED" && test -n "$EMBEDDING_API_URL"'
 }
 
+mc_schema_ready() {
+  /usr/bin/timeout 60 "$DOCKER" exec model-connector-model-connector-1 npx prisma migrate status >/dev/null 2>&1
+}
+
 mc_image_override() {
   # Only fixed broker-owned local tag prefixes are interpolated.
   printf '{"services":{"model-connector":{"image":"model-connector-%s:app"},"codex-sidecar":{"image":"model-connector-%s:sidecar"}}}\n'     "$1" "$1"
@@ -1516,6 +1524,8 @@ mc_restore_release() {
     mc_compose "$mc_pending/recovery.json" up -d --force-recreate --no-build --pull never &&
     mc_wait_release "$sha" "$app_image" "$sidecar_image" &&
     mc_runtime_settings &&
+    mc_schema_ready &&
+    mc_wait_release "$sha" "$app_image" "$sidecar_image" &&
     mc_clear_pending || return 1
   printf 'MC_DEPLOY_ROLLBACK_VERIFIED sha=%s image=%s sidecar=%s\n' "$sha" "$app_image" "$sidecar_image"
 }
@@ -1606,9 +1616,9 @@ mc_deploy_current() (
         die 'migration failed; schema and recovery require operator verification'
       rm -- "$mc_pending/schema-uncertain"
     else
-      if ! "$DOCKER" exec model-connector-model-connector-1 npx prisma migrate status; then
-        mc_restore_release || die 'existing database schema unverified and recovery failed'
-        die 'existing database schema unverified; predecessor restored'
+      if ! mc_schema_ready; then
+        mc_restore_release || die 'candidate database schema unverified; predecessor recovery unverified'
+        die 'candidate database schema unverified; predecessor restored and verified'
       fi
     fi
     if mc_wait_release "$candidate" "$new_app" "$new_sidecar" && mc_runtime_settings; then

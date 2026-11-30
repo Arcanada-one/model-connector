@@ -68,11 +68,32 @@ cat > "$fixture/bin/docker" <<'STUB'
 set -euo pipefail
 case "$1" in
   compose)
+    shift
+    [[ "$1" == -p && "$2" == model-connector ]]
+    shift 2
+    [[ "$1" == -f && "$2" == docker-compose.yml &&
+      "$3" == -f && "$4" == docker-compose.codex.yml ]]
+    shift 4
+    override=''
+    if [[ "$1" == -f ]]; then
+      override="$2"
+      [[ "$override" == */candidate.json || "$override" == */recovery.json ]]
+      [[ -f "$override" ]]
+      shift 2
+    fi
+    if [[ "$*" == 'config --services' ]]; then
+      release="$(cat "$FIXTURE/checkout")"
+      if [[ "$release" == "$PREDECESSOR" && "$override" != */recovery.json ]]; then
+        [[ -z "$override" ]]
+      else
+        [[ -n "$override" ]]
+      fi
+    fi
     case " $* " in
       *' config --services '*) printf 'model-connector\ncodex-sidecar\n' ;;
       *' up '*)
         [[ " $* " == *' --pull never '* ]]
-        if [[ "$*" == *recovery.json* ]]; then
+        if [[ "$override" == *recovery.json ]]; then
           echo recovery-up >> "$FIXTURE/calls"
           [[ "$DEPLOY_CASE" != rollback-error ]] || exit 3
           echo previous > "$FIXTURE/live"
@@ -101,8 +122,11 @@ case "$1" in
     esac ;;
   exec)
     if [[ " $* " == *' prisma migrate '* ]]; then
-      echo "migration-${!#}" >> "$FIXTURE/calls"
-      [[ "$DEPLOY_CASE" != migration-error ]] || exit 3
+      live="$(cat "$FIXTURE/live")"
+      echo "migration-${!#}-$live" >> "$FIXTURE/calls"
+      case "$DEPLOY_CASE:$live" in
+        migration-error:candidate|schema-status-candidate:candidate|schema-status-both:*) exit 3 ;;
+      esac
     fi ;;
   *) exit 91 ;;
 esac
@@ -164,22 +188,31 @@ run_case() {
   echo "PASS $scenario"
 }
 
+assert_no_call() {
+  local forbidden="$1" rc=0
+  grep -qx -- "$forbidden" "$fixture/calls" || rc=$?
+  if [[ "$rc" != 1 ]]; then
+    echo "FAIL expected no $forbidden call (trace query exit $rc)" >&2
+    exit 1
+  fi
+}
+
 run_case pass 0 "MC_DEPLOY_VERIFIED sha=$CANDIDATE"
 [[ "$(head -n 4 "$fixture/calls")" == $'tip-first\nbuild\ntip-final\ncandidate-up' ]]
 [[ ! -e "$state/pending" ]]
 
 for phase in early late; do
   run_case "$phase-stale" 0 'MC_DEPLOY_SUPERSEDED'
-  ! grep -qx candidate-up "$fixture/calls"
+  assert_no_call candidate-up
   [[ "$(cat "$fixture/checkout")" == "$PREDECESSOR" && ! -e "$state/pending" ]]
   run_case "$phase-error" 1 'cannot verify live main'
-  ! grep -qx candidate-up "$fixture/calls"
+  assert_no_call candidate-up
   run_case "$phase-invalid" 1 'cannot verify live main'
-  ! grep -qx candidate-up "$fixture/calls"
+  assert_no_call candidate-up
 done
 
 run_case build-error 1 'serving containers unchanged'
-! grep -qx candidate-up "$fixture/calls"
+assert_no_call candidate-up
 [[ "$(cat "$checkout/.env")" == predecessor-env ]]
 
 for scenario in wrong-image wrong-sha missing-sha duplicate-sha; do
@@ -208,13 +241,34 @@ grep -Fq "MC_DEPLOY_ROLLBACK_VERIFIED sha=$PREDECESSOR" "$fixture/operator"
 [[ ! -e "$state/pending" ]]
 echo 'PASS direct-root retry of a failed rollback'
 
+run_case schema-status-candidate 1 "MC_DEPLOY_ROLLBACK_VERIFIED sha=$PREDECESSOR"
+grep -qx migration-status-candidate "$fixture/calls"
+grep -qx recovery-up "$fixture/calls"
+grep -qx migration-status-previous "$fixture/calls"
+[[ ! -e "$state/pending" ]]
+
+run_case schema-status-both 1 'recovery unverified'
+grep -qx migration-status-candidate "$fixture/calls"
+grep -qx recovery-up "$fixture/calls"
+grep -qx migration-status-previous "$fixture/calls"
+[[ -f "$state/pending/identity" ]]
+if grep -Fq 'MC_DEPLOY_ROLLBACK_VERIFIED' "$fixture/output"; then
+  echo 'FAIL unresolved predecessor schema reported as verified' >&2
+  exit 1
+fi
+if bash "$fixture/broker" model-connector deploy-current "$CANDIDATE" > "$fixture/fence" 2>&1; then
+  echo 'FAIL unresolved predecessor schema allowed deployment' >&2
+  exit 1
+fi
+grep -Fq 'Model Connector recovery pending' "$fixture/fence"
+
 run_case migration-unapproved 1 'migration requires exact predecessor'
-! grep -qx candidate-up "$fixture/calls"
+assert_no_call candidate-up
 run_case migration-pass 0 "MC_DEPLOY_VERIFIED sha=$CANDIDATE"
-grep -qx migration-deploy "$fixture/calls"
+grep -qx migration-deploy-candidate "$fixture/calls"
 run_case migration-error 1 'schema and recovery require operator verification'
 [[ -f "$state/pending/schema-uncertain" ]]
-! grep -qx recovery-up "$fixture/calls"
+assert_no_call recovery-up
 
 for action in sync build up run-deploy; do
   if bash "$fixture/broker" model-connector "$action" > "$fixture/legacy" 2>&1; then

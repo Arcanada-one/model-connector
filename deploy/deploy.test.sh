@@ -49,7 +49,10 @@ deploy >"$fixture/pass-output" 2>&1
 mapfile -t commands <"$COMMANDS"
 [[ "${#commands[@]}" == 1 ]]
 [[ "${commands[0]}" == "compose -p model-connector -f docker-compose.yml -f docker-compose.codex.yml -f $override build" ]]
-! rg -q 'fixture-secret-never-log' "$fixture/fail-output" "$fixture/pass-output"
+if rg -q 'fixture-secret-never-log' "$fixture/fail-output" "$fixture/pass-output"; then
+  echo 'FAIL deploy output printed a fixture secret' >&2
+  exit 1
+fi
 echo 'PASS preparation builds only and does not change running containers'
 
 # EMBEDDING_API_URL declaration: only an absent or blank key is filled, an operator value is kept.
