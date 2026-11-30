@@ -96,13 +96,23 @@ describe('BaseCliConnector', () => {
         CODEX_HOME: '/fixture/codex',
         GEMINI_CLI_HOME: '/fixture/gemini',
       };
+      const cursorProfile = {
+        CURSOR_CONFIG_DIR: '/fixture/cursor',
+        DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture/session-bus',
+        GNOME_KEYRING_CONTROL: '/fixture/keyring',
+      };
       const serverOnly = {
         STATS_READ_TOKEN: 'fixture-stats',
         DATABASE_URL: 'fixture-db',
         CODEX_VAULT_SECRET_ID: 'fixture-broker',
         UNRECOGNIZED_SERVER_SETTING: 'fixture-unknown',
       };
-      const entries = Object.entries({ ...runtime, ...providerEnv, ...serverOnly });
+      const entries = Object.entries({
+        ...runtime,
+        ...providerEnv,
+        ...cursorProfile,
+        ...serverOnly,
+      });
       for (const [name, value] of entries) vi.stubEnv(name, value);
 
       try {
@@ -114,6 +124,7 @@ describe('BaseCliConnector', () => {
         expect(JSON.parse(result.stdout)).toEqual({
           ...runtime,
           [ownKey]: provider === 'claude-code' ? 'fixture-override' : providerEnv[ownKey],
+          ...(provider === 'cursor' && cursorProfile),
         });
       } finally {
         vi.unstubAllEnvs();

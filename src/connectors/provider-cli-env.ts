@@ -56,7 +56,12 @@ const PROVIDER_ENV: Readonly<Record<string, readonly string[]>> = {
     'ANTHROPIC_BASE_URL',
   ],
   codex: ['CODEX_HOME', 'CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'],
-  cursor: ['CURSOR_API_KEY'],
+  cursor: [
+    'CURSOR_API_KEY',
+    'CURSOR_CONFIG_DIR',
+    'DBUS_SESSION_BUS_ADDRESS',
+    'GNOME_KEYRING_CONTROL',
+  ],
   gemini: ['GEMINI_CLI_HOME'],
 };
 
