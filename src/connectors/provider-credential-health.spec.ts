@@ -138,7 +138,33 @@ describe('ProviderCredentialHealthService', () => {
     const service = new ProviderCredentialHealthService(deps({ runCommand }));
 
     await expect(service.check('claude-code')).resolves.toMatchObject({ state: 'missing' });
-    expect(runCommand).toHaveBeenCalledWith('claude', ['auth', 'status']);
+    expect(runCommand).toHaveBeenCalledWith('claude', ['auth', 'status'], {});
+  });
+
+  it('passes only the expected provider environment to CLI status commands', async () => {
+    const runCommand = vi.fn(async () => ({ code: 1, stdout: '' }));
+    const service = new ProviderCredentialHealthService(
+      deps({
+        runCommand,
+        env: {
+          HOME: '/fixture/home',
+          CLAUDE_CONFIG_DIR: '/fixture/claude',
+          CURSOR_API_KEY: 'fixture-cursor',
+          STATS_READ_TOKEN: 'fixture-stats',
+        },
+      }),
+    );
+
+    await service.checkAdvertised(['claude-code', 'cursor']);
+
+    expect(runCommand).toHaveBeenCalledWith('claude', ['auth', 'status'], {
+      HOME: '/fixture/home',
+      CLAUDE_CONFIG_DIR: '/fixture/claude',
+    });
+    expect(runCommand).toHaveBeenCalledWith('cursor-agent', ['status'], {
+      HOME: '/fixture/home',
+      CURSOR_API_KEY: 'fixture-cursor',
+    });
   });
 
   it('accepts authenticated Claude and Cursor status probes without exposing command output', async () => {
