@@ -67,7 +67,7 @@ readonly KC_LOG_TIMEOUT=8
 readonly KC_DIAGNOSTIC_ROOT=/root/kcp17-readiness
 # Content-addressed root helper; no runner-owned import or path override.
 # shellcheck disable=SC2034 # Root installer consumes the broker's sudoers pin.
-readonly BILLING_SUDOERS_SHA=c6b1c044c34a2fa07b7504eda5d609c92047cb79caaa3cb2e5ff7e53bb7d481d
+readonly BILLING_SUDOERS_SHA=7c4294971e2c45e3e4a802010f730deea1e04c1912bd1911b0643c5e1b5c4d42
 readonly PRIME_TRANSACTION_SHA=cd830c6c69c8d019cd97014f3031fdb40a7f06e16698efb3d643a5472bca2aee
 readonly BILLING_TRANSACTION_SHA=b2e93bfc4b371323a2eb460e1751b77d8aeb80a3fc6675e6bc995fa718dc11c3
 
