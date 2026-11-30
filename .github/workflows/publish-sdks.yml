@@ -10,6 +10,7 @@ on:
       - 'packages/sdk-python/**'
       - '.github/workflows/publish-sdks.yml'
       - 'dev-tools/publish-sdks-npm-token.test.py'
+      - 'dev-tools/npm-publish-origin.cjs'
 
 concurrency:
   group: publish-sdk
@@ -26,7 +27,11 @@ jobs:
   build-ts:
     name: TypeScript — build + test + dry-run
     # Datarim fork deny: refuse untrusted fork PR code on org self-hosted runners.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.repository == 'Arcanada-one/model-connector' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v')) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: [self-hosted, Linux, ci-general]
     permissions:
       contents: read
@@ -79,7 +84,9 @@ jobs:
 
   tag-ancestor-gate:
     # Validate the tagged source without exposing the npm environment token.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v')
+    if: >-
+      github.repository == 'Arcanada-one/model-connector' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v')
     runs-on: [self-hosted, Linux, ci-general]
     permissions:
       contents: read
@@ -102,7 +109,9 @@ jobs:
   publish-ts:
     name: TypeScript — publish to npm (NPM_TOKEN)
     needs: [build-ts, tag-ancestor-gate]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v')
+    if: >-
+      github.repository == 'Arcanada-one/model-connector' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v')
     runs-on: [self-hosted, Linux, ci-general]
     environment: npm
     permissions:
@@ -120,26 +129,55 @@ jobs:
         with:
           node-version: '22.23.4'
           cache: pnpm
-          registry-url: 'https://registry.npmjs.org'
 
       - run: pnpm install --frozen-lockfile
 
       - name: Build SDK
         run: pnpm --filter @arcanada/model-connector-sdk build
 
-      # NODE_AUTH_TOKEN via setup-node registry-url .npmrc; no --provenance off GH-hosted.
       - name: Publish to npm
+        shell: bash
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          SDK_NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          pnpm --filter @arcanada/model-connector-sdk publish \
+          set +x
+          set +a
+          unset npm_token
+          npm_token="${SDK_NPM_TOKEN-}"
+          unset SDK_NPM_TOKEN NODE_AUTH_TOKEN NPM_TOKEN
+          set -euo pipefail
+
+          if [[ ! "$npm_token" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::The npm environment must provide a valid publishing token." >&2
+            exit 1
+          fi
+
+          umask 077
+          config="$(mktemp "$RUNNER_TEMP/sdk-npm-auth.XXXXXXXX")"
+          trap 'rm -f -- "$config"' EXIT
+          exec 3<>"$config"
+          rm -- "$config"
+          trap - EXIT
+          # The pathname is gone before it contains a credential. Only the
+          # shell holds the descriptor, and pnpm gets a path to read it.
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$npm_token" >&3
+          unset npm_token
+          NODE_OPTIONS="--require=\"$GITHUB_WORKSPACE/dev-tools/npm-publish-origin.cjs\"" \
+            NPM_CONFIG_USERCONFIG="/proc/$$/fd/3" \
+            NPM_CONFIG_REGISTRY="https://registry.npmjs.org/" \
+            pnpm --filter @arcanada/model-connector-sdk publish \
             --access public \
-            --no-git-checks
+            --no-git-checks --ignore-scripts 3>&-
+          exec 3>&-
 
   build-python:
     name: Python — build + test + twine check
     # Datarim fork deny: refuse untrusted fork PR code on org self-hosted runners.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.repository == 'Arcanada-one/model-connector' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v')) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: [self-hosted, Linux, X64, ci-general]
     permissions:
       id-token: write
@@ -178,7 +216,9 @@ jobs:
         run: twine check dist/*
 
       - name: Publish to PyPI
-        if: startsWith(github.ref, 'refs/tags/sdk-v')
+        if: >-
+          github.repository == 'Arcanada-one/model-connector' &&
+          github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v')
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: packages/sdk-python/dist/
