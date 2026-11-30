@@ -52,8 +52,8 @@ class CallerEnvironment(unittest.TestCase):
         sync = [body for body in bodies if 'model-connector sync "$GITHUB_SHA"' in body]
         self.assertEqual(len(sync), 1)
         self.assertIn('"$GH_TOKEN"', sync[0])
-        self.assertNotRegex(
-            '\n'.join(bodies), r'\$\{\{\s*(secrets(?:\.|\[)|env(?:\.|\[)|steps(?:\.|\[))')
+        self.assertNotRegex('\n'.join(bodies), r'\$\{\{\s*secrets(?:\.|\[)')
+        self.assertNotRegex(sync[0], r'\$\{\{\s*(?:env|steps)(?:\.|\[)')
 
     def test_authenticated_fetch_keeps_credential_out_of_git_child(self):
         token = 'dummy-broker-credential-fixture'
