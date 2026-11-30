@@ -138,7 +138,13 @@ class WorkflowContract(unittest.TestCase):
         self.assertIsNotNone(deploy)
         deploy_text = deploy.group(1)
         self.assertIn("needs: lint-and-test", deploy_text)
-        self.assertIn("if: github.ref == 'refs/heads/main' && github.event_name == 'push'", deploy_text)
+        self.assertRegex(
+            deploy_text,
+            r"(?m)^    if: >-\n"
+            r"      vars\.MODEL_CONNECTOR_AUTO_DEPLOY_ENABLED == 'true' &&\n"
+            r"      github\.ref == 'refs/heads/main' && github\.event_name == 'push'\n"
+            r"    runs-on: \[self-hosted, linux, arcana-prd-host\]$",
+        )
         self.assertIn("group: deploy-model-connector", deploy_text)
         self.assertIn("cancel-in-progress: false", deploy_text)
 
