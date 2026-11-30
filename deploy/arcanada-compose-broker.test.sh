@@ -11,6 +11,7 @@ env_root="${fixture_dir}/env"
 bin_root="${fixture_dir}/bin"
 broker="${fixture_dir}/broker"
 mkdir -p "${state_root}/muneral/apps/api/scripts" "${env_root}" "${bin_root}"
+chmod 0755 "$state_root"
 cp "$subject" "$broker"
 
 # A2-260 — a REAL HEAD, not an empty `.git` directory. muneral is now in the
@@ -44,6 +45,8 @@ sed -i \
   -e "s#^readonly ENV_ROOT=.*#readonly ENV_ROOT='${env_root}'#" \
   -e "s#^readonly NODE=.*#readonly NODE='${fake_node}'#" \
   -e "s#== 'root'#== '${owner}'#g" \
+  -e 's/"$EUID" == 0/"$EUID" == '"$(id -u)"'/' \
+  -e "s/0:755/$(id -u):755/g; s/0:700/$(id -u):700/g; s/0:600/$(id -u):600/g" \
   `# install(1) can only set an owner as root, and the CI runner is not root.` \
   `# The harness already rewrites the root-ownership CHECK above for the same` \
   `# reason; this rewrites the ownership it ASSIGNS, so the placement cases can` \
@@ -1779,3 +1782,79 @@ tb_fail talo_smoke_has_no_row 'service has no smoke check: talomnia-backend' '' 
 tb_fail talo_env_get_has_no_row 'service exposes no environment keys: talomnia-backend' '' talomnia-backend env-get SECRET
 tb_fail talo_aggregate_readback_refused 'service has no aggregate readback: talomnia-backend' '' talomnia-backend aggregate-readback
 tb_fail talo_unknown_action_refused 'unknown action: not-an-action' '' talomnia-backend not-an-action
+
+# Isolate the actual service dispatch and approval functions. Existing sync,
+# build and Docker boundaries are stubbed, with no host or registry access.
+dm_root="$fixture_dir/doc-md"
+mkdir -m 0755 "$dm_root"
+dm_test="$fixture_dir/doc-md-broker"
+sed \
+  -e '/^main "\$@"$/d' \
+  -e "s#^readonly STATE_ROOT=.*#readonly STATE_ROOT='$dm_root'#" \
+  -e "s/0:755/$(id -u):755/g; s/0:700/$(id -u):700/g; s/0:600/$(id -u):600/g" \
+  -e 's/"$EUID" == 0/"$EUID" == '"$(id -u)"'/' \
+  "$subject" >"$dm_test"
+cat >>"$dm_test" <<'SH'
+cmd_sync() {
+  [[ "$1" == doc-md-html && "$2" == "$TEST_MAIN" && "${3:-}" == current ]] || die 'fixture tip changed'
+  IFS= read -r input
+  [[ "$input" == synthetic-input ]] || die 'fixture stdin missing'
+  printf '%s\n' "$2" >"$STATE_ROOT/checkout"
+}
+cmd_build() { echo build >>"$STATE_ROOT/calls"; }
+cmd_up() {
+  [[ "$*" == $'doc-md-html\n--no-build\n--pull\nnever' ]] || die 'unexpected activation arguments'
+  echo up >>"$STATE_ROOT/calls"
+}
+require_clean_tracked_state() { [[ ! -f "$STATE_ROOT/dirty" ]] || die 'fixture drift'; }
+head_sha() { cat "$STATE_ROOT/checkout"; }
+doc_md_image_id() { printf '%s\n' "$TEST_IMAGE"; }
+main "$@"
+SH
+export TEST_MAIN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+dm_old=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+export TEST_IMAGE=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+dm_call() {
+  local caller="$1"; shift
+  SUDO_USER="$caller" SUDO_UID=0 bash "$dm_test" doc-md-html "$@"
+}
+dm_refuse() {
+  local expected="$1"; shift
+  if dm_call "$@" >"$fixture_dir/doc-md.out" 2>&1; then
+    echo "FAIL doc-md unexpectedly accepted $*"; exit 1
+  fi
+  grep -Fqx "arcanada-compose-broker: $expected" "$fixture_dir/doc-md.out"
+}
+dm_prepare() { dm_call root prepare-current "$1" "$2" <<<synthetic-input; }
+
+[[ "$(dm_call ci-runner-deploy current-status "$TEST_MAIN" 101.1)" == 'DOC_MD_CURRENT_V1 pending' ]]
+dm_refuse 'direct Root operation required' ci-runner-deploy prepare-current "$TEST_MAIN" 101.1
+dm_refuse 'direct Root operation required' ci-runner-deploy up
+dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+dm_refuse 'fixture tip changed' root prepare-current "$dm_old" 101.1
+dm_prepare "$TEST_MAIN" 101.1
+[[ "$(dm_call ci-runner-deploy current-status "$TEST_MAIN" 101.1)" == 'DOC_MD_CURRENT_V1 ready' ]]
+dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$TEST_MAIN" 101.2
+dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$dm_old" 101.1
+dm_refuse 'dedicated deploy runner required' ci-runner activate-current "$TEST_MAIN" 101.1
+TEST_IMAGE=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+  dm_refuse 'prepared image changed' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+printf '%s\n' "$dm_old" >"$dm_root/checkout"
+dm_refuse 'prepared checkout changed' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+printf '%s\n' "$TEST_MAIN" >"$dm_root/checkout"
+touch "$dm_root/dirty"
+dm_refuse 'fixture drift' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+rm -- "$dm_root/dirty"
+(
+  flock -n 9
+  dm_refuse 'another deployment operation holds the lock' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+) 9>"$dm_root/.doc-md-html-deploy/lock"
+dm_call ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+dm_prepare "$TEST_MAIN" 101.2
+printf '%s %s %s %s\n' "$TEST_MAIN" 101.2 1 "$TEST_IMAGE" >"$dm_root/.doc-md-html-deploy/approval"
+dm_refuse 'no current approval for this run' ci-runner-deploy activate-current "$TEST_MAIN" 101.2
+chmod 0644 "$dm_root/.doc-md-html-deploy/approval"
+dm_refuse 'cannot read deployment authorization' ci-runner-deploy current-status "$TEST_MAIN" 101.2
+[[ "$(grep -cx up "$dm_root/calls")" == 1 ]]
+echo 'PASS doc-md revision-bound preparation and one-use activation fixtures'

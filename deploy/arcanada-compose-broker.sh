@@ -590,7 +590,7 @@ require_clean_tracked_state() {
 # per-path action. After the checkout the exact commit and a fully clean tracked state are verified before
 # BROKER_SYNC_PASS is printed.
 cmd_sync() {
-  local svc="$1" sha="$2" dir
+  local svc="$1" sha="$2" freshness="${3:-}" dir
   dir="$(checkout_dir "$svc")"
   [[ -z "${AUTH[$svc]+set}" ]] || read_fetch_credential
   if [[ ! -d "$dir/.git" ]]; then
@@ -598,7 +598,15 @@ cmd_sync() {
     "$GIT" clone --quiet "${REPOS[$svc]}" "$dir"
   fi
   require_clean_tracked_state "$dir" "$svc" before-checkout
-  "$GIT" -C "$dir" fetch --quiet origin main
+  if [[ "$svc" == doc-md-html && "$freshness" == current ]]; then
+    # Use the compiled origin and a fresh ref for this transaction.
+    "$GIT" -C "$dir" -c http.followRedirects=false fetch --quiet --no-tags \
+      "${REPOS[$svc]}" '+refs/heads/main:refs/remotes/origin/main'
+    [[ "$("$GIT" -C "$dir" rev-parse --verify refs/remotes/origin/main)" == "$sha" ]] ||
+      die 'refusing: requested commit is no longer the main tip'
+  else
+    "$GIT" -C "$dir" fetch --quiet origin main
+  fi
   "$GIT" -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null || die 'sha not found after fetch'
   "$GIT" -C "$dir" merge-base --is-ancestor "$sha" origin/main ||
     die 'refusing: sha is not reachable from origin/main'
@@ -623,10 +631,103 @@ cmd_build() {
   "$DOCKER" "${COMPOSE_ARGV[@]}" build
 }
 cmd_up() {
-  require_checkout "$1"; compose_env "$1"; set_compose_argv "$1"
-  [[ "$1" != kc-corpus-scrutator ]] || kcc_config_contract
-  "$DOCKER" "${COMPOSE_ARGV[@]}" up -d
+  local svc="$1"
+  shift
+  require_checkout "$svc"; compose_env "$svc"; set_compose_argv "$svc"
+  [[ "$svc" != kc-corpus-scrutator ]] || kcc_config_contract
+  "$DOCKER" "${COMPOSE_ARGV[@]}" up -d "$@"
 }
+
+# Root prepares the build with its stdin credential. The runner can only
+# activate that prepared image once, for the named workflow run and attempt.
+doc_md_deploy_state() {
+  local state="$STATE_ROOT/.doc-md-html-deploy"
+  [[ -d "$STATE_ROOT" && ! -L "$STATE_ROOT" &&
+    "$(stat -c '%u:%a' "$STATE_ROOT")" == 0:755 ]] || die 'unsafe deploy state root'
+  if [[ ! -e "$state" && ! -L "$state" ]]; then
+    mkdir -m 0700 "$state" || [[ -d "$state" ]] || die 'cannot create deploy state'
+  fi
+  [[ -d "$state" && ! -L "$state" &&
+    "$(stat -c '%u:%a' "$state")" == 0:700 ]] || die 'unsafe deploy state directory'
+  printf '%s\n' "$state"
+}
+
+doc_md_root_operator() {
+  [[ "$EUID" == 0 && "${SUDO_UID:-0}" == 0 && "${SUDO_USER:-root}" == root ]] ||
+    die 'direct Root operation required'
+}
+
+doc_md_prepared_image() {
+  local state="$1" expected_sha="$2" expected_attempt="$3"
+  local sha attempt expires image extra now
+  local file="$state/approval"
+  [[ -e "$file" || -L "$file" ]] || return 1
+  if [[ ! -f "$file" || -L "$file" || "$(stat -c '%u:%a' "$file")" != 0:600 ]]; then
+    return 2
+  fi
+  IFS=' ' read -r sha attempt expires image extra <"$file" || return 2
+  [[ "$expires" =~ ^[1-9][0-9]{0,9}$ && "$image" =~ ^sha256:[0-9a-f]{64}$ && -z "$extra" ]] ||
+    return 2
+  now="$(date +%s)"
+  [[ "$sha" == "$expected_sha" && "$attempt" == "$expected_attempt" && "$now" -lt "$expires" ]] || return 1
+  printf '%s\n' "$image"
+}
+
+doc_md_image_id() {
+  "$DOCKER" image inspect doc-md-html-api:latest --format '{{.Id}}'
+}
+
+doc_md_current() (
+  local action="$1" sha="$2" attempt="$3"
+  local state image pending dir
+  [[ "$attempt" =~ ^[1-9][0-9]{0,19}\.[1-9][0-9]{0,9}$ ]] || die 'invalid workflow run attempt'
+  state="$(doc_md_deploy_state)"
+  if [[ "$action" == current-status ]]; then
+    if image="$(doc_md_prepared_image "$state" "$sha" "$attempt")"; then
+      echo 'DOC_MD_CURRENT_V1 ready'
+    else
+      [[ "$?" -eq 1 ]] || die 'cannot read deployment authorization'
+      echo 'DOC_MD_CURRENT_V1 pending'
+    fi
+    return
+  fi
+
+  exec 9>"$state/lock"
+  flock -n 9 || die 'another deployment operation holds the lock'
+  if [[ "$action" == prepare-current ]]; then
+    doc_md_root_operator
+    rm -f -- "$state/approval"
+    ( cmd_sync doc-md-html "$sha" current )
+    cmd_build doc-md-html
+    image="$(doc_md_image_id)"
+    [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid prepared image identity'
+    pending="$(mktemp "$state/.approval.XXXXXXXX")"
+    printf '%s %s %s %s\n' "$sha" "$attempt" "$(( $(date +%s) + 900 ))" "$image" >"$pending"
+    mv -T -- "$pending" "$state/approval"
+    echo "DOC_MD_CURRENT_PREPARED sha=$sha attempt=$attempt"
+    return
+  fi
+
+  [[ "${SUDO_USER:-}" == ci-runner-deploy ]] || die 'dedicated deploy runner required'
+  image="$(doc_md_prepared_image "$state" "$sha" "$attempt")" || die 'no current approval for this run'
+  dir="$(checkout_dir doc-md-html)"
+  require_clean_tracked_state "$dir" doc-md-html before-activation
+  [[ "$(head_sha doc-md-html)" == "$sha" ]] || die 'prepared checkout changed'
+  [[ "$(doc_md_image_id)" == "$image" ]] || die 'prepared image changed'
+  rm -- "$state/approval"
+  cmd_up doc-md-html --no-build --pull never
+)
+
+doc_md_legacy_mutation() (
+  local action="$1" state
+  shift
+  doc_md_root_operator
+  state="$(doc_md_deploy_state)"
+  exec 9>"$state/lock"
+  flock -n 9 || die 'another deployment operation holds the lock'
+  rm -f -- "$state/approval"
+  "cmd_$action" doc-md-html "$@"
+)
 cmd_ps()    { require_checkout "$1"; compose_env "$1"; set_compose_argv "$1"; "$DOCKER" "${COMPOSE_ARGV[@]}" ps; }
 cmd_logs() {
   local n="${2:-100}"
@@ -1391,6 +1492,20 @@ main() {
   [[ $# -ge 2 ]] || die "$usage"
   local svc action
   svc="$(validate_service "$1")"; action="$2"; shift 2
+  if [[ "$svc" == doc-md-html ]]; then
+    case "$action" in
+      prepare-current|current-status|activate-current)
+        [[ $# -eq 2 ]] || die 'expected a source SHA and workflow run attempt'
+        doc_md_current "$action" "$(validate_sha "$1")" "$2"
+        return ;;
+      sync) [[ $# -eq 1 ]] || die 'sync takes exactly one sha'
+        doc_md_legacy_mutation "$action" "$(validate_sha "$1")"
+        return ;;
+      build|up|pull) [[ $# -eq 0 ]] || die 'expected no arguments'
+        doc_md_legacy_mutation "$action"
+        return ;;
+    esac
+  fi
   if [[ "$svc" == knowledge-contract-scrutator ]]; then
     case "$action" in
       kc-deploy) [[ $# -eq 1 ]] || die 'kc-deploy takes one main sha'
