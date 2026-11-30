@@ -510,19 +510,49 @@ install_env() {
   install -m 0600 -o root -g root "$ROOT_ENV_PATH" "$(dirname -- "$compose_file")/.env"
 }
 
-# A credential for a private fetch arrives on stdin, is validated, and is
-# passed to git through the environment. The environment of a root process is
-# not readable by the runner; an argv is.
-read_fetch_credential() {
-  local tok=''
-  read -r -t 10 tok </dev/stdin || true
-  [[ -n "$tok" ]] || die 'this service needs a fetch credential on stdin'
-  [[ "$tok" =~ ^[A-Za-z0-9_.-]{20,512}$ ]] || die 'malformed fetch credential'
-  GIT_CONFIG_COUNT=1
-  GIT_CONFIG_KEY_0='http.extraHeader'
-  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
-  export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-}
+# Limit the credential's lifetime to clone/fetch. The helper opens its
+# private file on stdin and returns the credential on Git's helper pipe.
+sync_remote() (
+  set +ax
+  local svc="$1" dir="$2" remote="${REPOS[$1]}" credential_dir tok=''
+  local -a git_options=()
+  if [[ -n "${AUTH[$svc]+set}" ]]; then
+    export -n tok
+    read -r -t 10 tok || true
+    [[ -n "$tok" ]] || die 'this service needs a fetch credential on stdin'
+    [[ "$tok" =~ ^[A-Za-z0-9_.-]{20,512}$ ]] || die 'malformed fetch credential'
+    credential_dir="$(mktemp -d /tmp/arcanada-broker-git.XXXXXXXX)" || exit
+    trap 'rm -rf -- "$credential_dir"' EXIT
+    (umask 077; printf '%s\n' "$tok" >"$credential_dir/credential") || exit
+    unset tok
+    cat >"$credential_dir/helper" <<'HELPER' || exit
+#!/bin/sh
+unset https
+[ "$1" = get ] || exit 0
+while IFS= read -r entry && [ -n "$entry" ]; do
+  case "$entry" in protocol=https) https=1 ;; esac
+done
+[ "${https:-}" = 1 ] || exit 0
+unset password
+IFS= read -r password <"${0%/*}/credential" || exit 1
+printf 'username=x-access-token\npassword=%s\n' "$password"
+HELPER
+    chmod 0700 "$credential_dir/helper" || exit
+    git_options=(-c credential.helper= -c credential.useHttpPath=true
+      -c "credential.$remote.helper=$credential_dir/helper"
+      -c "http.$remote.extraHeader=" -c "http.$remote.followRedirects=false")
+  fi
+  if [[ ! -d "$dir/.git" ]]; then
+    install -d -m 0755 -o root -g root "$STATE_ROOT" || exit
+    GIT_TERMINAL_PROMPT=0 "$GIT" "${git_options[@]}" clone --quiet "$remote" "$dir" || exit
+  fi
+  require_clean_tracked_state "$dir" "$svc" before-checkout
+  if [[ -n "${AUTH[$svc]+set}" ]]; then
+    [[ "$("$GIT" -C "$dir" remote get-url origin)" == "$remote" ]] ||
+      die 'authenticated fetch origin differs from the service allowlist'
+  fi
+  GIT_TERMINAL_PROMPT=0 "$GIT" "${git_options[@]}" -C "$dir" fetch --quiet origin main
+)
 
 # Tracked drift: any difference between the checkout and its HEAD in the index or the worktree, plus
 # tracked paths whose changes git has been told to ignore (assume-unchanged / skip-worktree). Untracked files
@@ -592,13 +622,7 @@ require_clean_tracked_state() {
 cmd_sync() {
   local svc="$1" sha="$2" dir
   dir="$(checkout_dir "$svc")"
-  [[ -z "${AUTH[$svc]+set}" ]] || read_fetch_credential
-  if [[ ! -d "$dir/.git" ]]; then
-    install -d -m 0755 -o root -g root "$STATE_ROOT"
-    "$GIT" clone --quiet "${REPOS[$svc]}" "$dir"
-  fi
-  require_clean_tracked_state "$dir" "$svc" before-checkout
-  "$GIT" -C "$dir" fetch --quiet origin main
+  sync_remote "$svc" "$dir" || exit
   "$GIT" -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null || die 'sha not found after fetch'
   "$GIT" -C "$dir" merge-base --is-ancestor "$sha" origin/main ||
     die 'refusing: sha is not reachable from origin/main'

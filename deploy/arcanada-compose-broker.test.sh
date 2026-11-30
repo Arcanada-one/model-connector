@@ -1696,6 +1696,7 @@ sed \
   -e "s#^readonly GIT=.*#readonly GIT='$(command -v git)'#" \
   -e "s#== 'root'#== '${owner}'#g" \
   -e "s#install -m 0600 -o root -g root#install -m 0600 -o ${owner} -g $(id -gn)#" \
+  -e "/^declare -rA REPOS=(/,/^)/ s#='https://[^']*'#='${tb_origin}'#" \
   -e "s#/var/log/arcanada-deploy#${tb_root}/vlog#g" \
   "$subject" >"$tb_broker"
 chmod 0755 "$tb_broker"
