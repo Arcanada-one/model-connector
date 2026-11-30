@@ -1696,6 +1696,7 @@ sed \
   -e "s#^readonly GIT=.*#readonly GIT='$(command -v git)'#" \
   -e "s#== 'root'#== '${owner}'#g" \
   -e "s#install -m 0600 -o root -g root#install -m 0600 -o ${owner} -g $(id -gn)#" \
+  -e "/^declare -rA REPOS=(/,/^)/ s#='https://[^']*'#='${tb_origin}'#" \
   -e "s#/var/log/arcanada-deploy#${tb_root}/vlog#g" \
   "$subject" >"$tb_broker"
 chmod 0755 "$tb_broker"
@@ -1779,3 +1780,5 @@ tb_fail talo_smoke_has_no_row 'service has no smoke check: talomnia-backend' '' 
 tb_fail talo_env_get_has_no_row 'service exposes no environment keys: talomnia-backend' '' talomnia-backend env-get SECRET
 tb_fail talo_aggregate_readback_refused 'service has no aggregate readback: talomnia-backend' '' talomnia-backend aggregate-readback
 tb_fail talo_unknown_action_refused 'unknown action: not-an-action' '' talomnia-backend not-an-action
+
+bash "$script_dir/tests/model-connector-release.test.sh"

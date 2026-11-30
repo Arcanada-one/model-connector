@@ -536,25 +536,9 @@ jobs:
 
   deploy:
     needs: lint-and-test
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    # INFRA-0417 / SEC-0063. This job used to be an `appleboy/ssh-action` step
-    # holding an SSH private key, connecting to a host named by the DEPLOY_HOST
-    # secret, and executing forty lines of deploy logic inlined into a YAML
-    # string. Three problems, independent of which machine it pointed at:
-    #
-    #   * The deploy target was invisible. Nothing in this file said which
-    #     machine would be changed, so it could not be reviewed and could not
-    #     be moved without editing a secret. SEC-0063 exists because of exactly
-    #     this: the host is chosen by a runner label, never by an address in
-    #     config. The consolidation of three machines made it concrete — there
-    #     was no way to tell from the repository where this deploy landed.
-    #   * The deploy logic was not in the repository, so it was not lintable,
-    #     not testable and not diffable as code. It now lives in
-    #     deploy/deploy.sh, unchanged in behaviour.
-    #   * The job held shell access to production as a long-lived key.
-    #
-    # The label is host-unique (exactly one holder), unlike the shared
-    # `arcana-prod` that several runners on different machines advertise.
+    if: >-
+      vars.MODEL_CONNECTOR_AUTO_DEPLOY_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: [self-hosted, linux, arcana-prd-host]
     concurrency:
       group: deploy-model-connector
@@ -562,6 +546,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: scripts/ci
 
@@ -569,16 +554,22 @@ jobs:
         run: scripts/ci/runner-broker-preflight.sh
         env: { BROKER_PREFLIGHT_BIN: /usr/local/sbin/arcanada-compose-broker }
 
-      - name: Sync broker checkout to this commit
+      - name: Deploy exact current Model Connector revision
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set +x
+          set +a
           set -euo pipefail
-          printf '%s' "$GH_TOKEN" |
-            sudo -n /usr/local/sbin/arcanada-compose-broker model-connector sync "$GITHUB_SHA"
-
-      - name: Deploy (build, migrate, assert)
-        run: sudo -n /usr/local/sbin/arcanada-compose-broker model-connector run-deploy
-
-      - name: Status snapshot
-        run: sudo -n /usr/local/sbin/arcanada-compose-broker model-connector ps
+          unset mc_read_token
+          mc_read_token="$GH_TOKEN"
+          unset GH_TOKEN
+          source scripts/ci/github-release.sh
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          tip="$(mc_live_main)" || { echo 'Unable to verify live main' >&2; exit 1; }
+          unset mc_read_token
+          if [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo 'Skipping superseded Model Connector push'
+            exit 0
+          fi
+          sudo -n /usr/local/sbin/arcanada-compose-broker model-connector deploy-current "$GITHUB_SHA" </dev/null

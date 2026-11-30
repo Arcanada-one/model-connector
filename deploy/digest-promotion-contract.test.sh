@@ -9,6 +9,7 @@ deploy="$root/.github/workflows/deploy.yml"
 
 test -f "$ci"
 test -f "$deploy"
+[[ "$(grep -c 'tip="$(mc_live_main)"' "$deploy")" == 2 ]]
 
 grep -Fq 'publish-image:' "$ci"
 grep -Fq 'verify-published-image:' "$ci"
@@ -16,9 +17,15 @@ grep -Fq 'published-image.json' "$ci"
 grep -Fq 'ghcr.io/arcanada-one/model-connector' "$ci"
 grep -Fq 'model-connector-image-' "$ci"
 
-# Existing production deploy path must remain push-main broker sync+run-deploy.
-grep -Fq 'arcanada-compose-broker model-connector sync' "$ci"
-grep -Fq 'arcanada-compose-broker model-connector run-deploy' "$ci"
+# The default-off push deploy uses a single scoped broker transaction.
+grep -Fq "vars.MODEL_CONNECTOR_AUTO_DEPLOY_ENABLED == 'true' &&" "$ci"
+grep -Fq "github.ref == 'refs/heads/main' && github.event_name == 'push'" "$ci"
+grep -Fq 'arcanada-compose-broker model-connector deploy-current' "$ci"
+grep -Fq 'runs-on: [self-hosted, linux, arcana-prd-host]' "$ci"
+if grep -Eq 'arcanada-compose-broker model-connector (sync|run-deploy)' "$ci"; then
+  echo 'FAIL: production workflow uses an unguarded split deployment' >&2
+  exit 1
+fi
 grep -Fq 'group: deploy-model-connector' "$ci"
 grep -Fq 'cancel-in-progress: false' "$ci"
 
@@ -28,7 +35,7 @@ grep -Fq 'image_digest:' "$deploy"
 grep -Fq 'published-image.json' "$deploy"
 grep -Fq 'publication-post-state:' "$deploy"
 grep -Fq 'production_cutover=NOT_RUN' "$deploy"
-if grep -Eq 'arcanada-compose-broker model-connector (sync|run-deploy)' "$deploy"; then
+if grep -Eq 'arcanada-compose-broker model-connector (sync|run-deploy|deploy-current|recover-current)' "$deploy"; then
   echo 'FAIL: digest identity workflow must not invoke production broker cutover' >&2
   exit 1
 fi

@@ -310,12 +310,6 @@ declare -rA ENVFILE=(
 # environment it runs with.
 declare -rA SCRIPT=(
   [legal-arcana]='deploy/deploy.sh'
-  # INFRA-0417: model-connector's deploy was a 40-line inline script inside an
-  # `appleboy/ssh-action` step, targeting a host named by a SECRET. That is the
-  # opposite of SEC-0063 — the target is invisible in the workflow, cannot be
-  # reviewed, and cannot be moved without editing a secret. The script is now a
-  # reviewable file in the repository and the host is chosen by a runner label.
-  [model-connector]='deploy/deploy.sh'
 )
 # Schema-migration recipe run before `up`.
 declare -rA MIGRATE=(
@@ -510,19 +504,49 @@ install_env() {
   install -m 0600 -o root -g root "$ROOT_ENV_PATH" "$(dirname -- "$compose_file")/.env"
 }
 
-# A credential for a private fetch arrives on stdin, is validated, and is
-# passed to git through the environment. The environment of a root process is
-# not readable by the runner; an argv is.
-read_fetch_credential() {
-  local tok=''
-  read -r -t 10 tok </dev/stdin || true
-  [[ -n "$tok" ]] || die 'this service needs a fetch credential on stdin'
-  [[ "$tok" =~ ^[A-Za-z0-9_.-]{20,512}$ ]] || die 'malformed fetch credential'
-  GIT_CONFIG_COUNT=1
-  GIT_CONFIG_KEY_0='http.extraHeader'
-  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
-  export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-}
+# Limit the credential's lifetime to clone/fetch. The helper opens its
+# private file on stdin and returns the credential on Git's helper pipe.
+sync_remote() (
+  set +ax
+  local svc="$1" dir="$2" remote="${REPOS[$1]}" credential_dir tok=''
+  local -a git_options=()
+  if [[ -n "${AUTH[$svc]+set}" ]]; then
+    export -n tok
+    read -r -t 10 tok || true
+    [[ -n "$tok" ]] || die 'this service needs a fetch credential on stdin'
+    [[ "$tok" =~ ^[A-Za-z0-9_.-]{20,512}$ ]] || die 'malformed fetch credential'
+    credential_dir="$(mktemp -d /tmp/arcanada-broker-git.XXXXXXXX)" || exit
+    trap 'rm -rf -- "$credential_dir"' EXIT
+    (umask 077; printf '%s\n' "$tok" >"$credential_dir/credential") || exit
+    unset tok
+    cat >"$credential_dir/helper" <<'HELPER' || exit
+#!/bin/sh
+unset https
+[ "$1" = get ] || exit 0
+while IFS= read -r entry && [ -n "$entry" ]; do
+  case "$entry" in protocol=https) https=1 ;; esac
+done
+[ "${https:-}" = 1 ] || exit 0
+unset password
+IFS= read -r password <"${0%/*}/credential" || exit 1
+printf 'username=x-access-token\npassword=%s\n' "$password"
+HELPER
+    chmod 0700 "$credential_dir/helper" || exit
+    git_options=(-c credential.helper= -c credential.useHttpPath=true
+      -c "credential.$remote.helper=$credential_dir/helper"
+      -c "http.$remote.extraHeader=" -c "http.$remote.followRedirects=false")
+  fi
+  if [[ ! -d "$dir/.git" ]]; then
+    install -d -m 0755 -o root -g root "$STATE_ROOT" || exit
+    GIT_TERMINAL_PROMPT=0 "$GIT" "${git_options[@]}" clone --quiet "$remote" "$dir" || exit
+  fi
+  require_clean_tracked_state "$dir" "$svc" before-checkout
+  if [[ -n "${AUTH[$svc]+set}" ]]; then
+    [[ "$("$GIT" -C "$dir" remote get-url origin)" == "$remote" ]] ||
+      die 'authenticated fetch origin differs from the service allowlist'
+  fi
+  GIT_TERMINAL_PROMPT=0 "$GIT" "${git_options[@]}" -C "$dir" fetch --quiet origin main
+)
 
 # Tracked drift: any difference between the checkout and its HEAD in the index or the worktree, plus
 # tracked paths whose changes git has been told to ignore (assume-unchanged / skip-worktree). Untracked files
@@ -592,13 +616,7 @@ require_clean_tracked_state() {
 cmd_sync() {
   local svc="$1" sha="$2" dir
   dir="$(checkout_dir "$svc")"
-  [[ -z "${AUTH[$svc]+set}" ]] || read_fetch_credential
-  if [[ ! -d "$dir/.git" ]]; then
-    install -d -m 0755 -o root -g root "$STATE_ROOT"
-    "$GIT" clone --quiet "${REPOS[$svc]}" "$dir"
-  fi
-  require_clean_tracked_state "$dir" "$svc" before-checkout
-  "$GIT" -C "$dir" fetch --quiet origin main
+  sync_remote "$svc" "$dir" || exit
   "$GIT" -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null || die 'sha not found after fetch'
   "$GIT" -C "$dir" merge-base --is-ancestor "$sha" origin/main ||
     die 'refusing: sha is not reachable from origin/main'
@@ -1385,12 +1403,286 @@ cmd_kc_upgrade() {
     "$KC_IMAGE_ID" "$old_sha" "$sha"
 }
 
-usage='usage: <service> {sync <sha>|pull|build|up|ps|logs [n]|migrate|tag-rotate|tag-release|image-id|verify|rollback|promote|prune|freshness|smoke|env-get <KEY>|aggregate-readback|run-deploy|registry-login <user>|registry-logout|kc-deploy <sha>|kc-upgrade <sha>|kc-status|kc-stop}'
+# The Model Connector release path uses the fixed public origin. No runner
+# credential or Git credential helper is needed.
+mc_public_git() {
+  /usr/bin/env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null     GIT_TERMINAL_PROMPT=0 /usr/bin/timeout 120 "$GIT" -c credential.helper= -c http.extraHeader=     -c http.followRedirects=false -c protocol.allow=never -c protocol.https.allow=always "$@"
+}
+
+mc_main_tip() {
+  local row ref_pattern=$'^([a-f0-9]{40})\trefs/heads/main$'
+  row="$(mc_public_git ls-remote --exit-code "${REPOS[model-connector]}" refs/heads/main)" || return 1
+  [[ "$row" =~ $ref_pattern ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+mc_compose() {
+  local override="$1"
+  shift
+  local -a files=(-f docker-compose.yml -f docker-compose.codex.yml)
+  if [[ -n "$override" ]]; then
+    files+=(-f "$override")
+  fi
+  (cd "$mc_checkout" && "$DOCKER" compose -p model-connector "${files[@]}" "$@")
+}
+
+mc_known_services() {
+  local services
+  services="$(mc_compose "$1" config --services | LC_ALL=C sort)" || return 1
+  [[ "$services" == $'codex-sidecar\nmodel-connector' ]]
+}
+
+mc_served_sha() {
+  local response
+  response="$("$CURL" --disable --silent --show-error --noproxy '*' --proto '=http' --no-location     --connect-timeout 2 --max-time 4 --max-filesize 16384 --write-out $'\n%{http_code}'     http://127.0.0.1:3900/health)" && [[ "$response" == *$'\n200' ]] || return 1
+  /usr/bin/python3 -I -c '
+import json, re, sys
+
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+try:
+    body = json.load(sys.stdin, object_pairs_hook=unique)
+    sha = body["build"]["sha"]
+    if body["status"] != "ok" or not re.fullmatch(r"[a-f0-9]{40}", sha):
+        sys.exit(1)
+except (KeyError, TypeError, ValueError, RecursionError):
+    sys.exit(1)
+print(sha)
+' <<<"${response%$'\n200'}"
+}
+
+mc_running_image() {
+  local container="$1" image
+  image="$("$DOCKER" inspect --type container --format '{{if .State.Running}}{{.Image}}{{end}}' "$container")" || return 1
+  [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$image"
+}
+
+mc_image_id() {
+  local image
+  image="$("$DOCKER" image inspect --format '{{.Id}}' "$1")" || return 1
+  [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$image"
+}
+
+mc_wait_release() {
+  local sha="$1" app_image="$2" sidecar_image="$3" attempt
+  for ((attempt=1; attempt<=20; attempt++)); do
+    if [[ "$(mc_running_image model-connector-model-connector-1)" == "$app_image" &&
+      "$(mc_running_image model-connector-codex-sidecar)" == "$sidecar_image" &&
+      "$(mc_served_sha)" == "$sha" ]]; then
+      return 0
+    fi
+    ((attempt == 20)) || sleep 2
+  done
+  return 1
+}
+
+mc_runtime_settings() {
+  "$DOCKER" exec model-connector-model-connector-1 sh -c     'test -n "$CODEX_BINARY_PATH" && test -n "$CODEX_HOME" &&
+     test -n "$CODEX_VAULT_ROLE_ID" && test -n "$CODEX_VAULT_SECRET_ID" &&
+     test -n "$BILLING_ENFORCED" && test -n "$EMBEDDING_API_URL"'
+}
+
+mc_schema_ready() {
+  /usr/bin/timeout 60 "$DOCKER" exec model-connector-model-connector-1 npx prisma migrate status >/dev/null 2>&1
+}
+
+mc_image_override() {
+  # Only fixed broker-owned local tag prefixes are interpolated.
+  printf '{"services":{"model-connector":{"image":"model-connector-%s:app"},"codex-sidecar":{"image":"model-connector-%s:sidecar"}}}\n'     "$1" "$1"
+}
+
+mc_restore_checkout() {
+  local sha="$1"
+  require_clean_tracked_state "$mc_checkout" model-connector before-recovery
+  "$GIT" -C "$mc_checkout" -c core.hooksPath=/dev/null checkout --quiet --detach "$sha" &&
+    [[ "$(head_sha model-connector)" == "$sha" ]] &&
+    install -m 0600 "$mc_pending/predecessor.env" "$mc_checkout/.env"
+}
+
+mc_clear_pending() {
+  rm -f -- "$mc_pending/"{identity,predecessor.env,candidate.json,recovery.json} &&
+    rmdir -- "$mc_pending"
+}
+
+mc_restore_release() {
+  local sha app_image sidecar_image extra
+  [[ ! -e "$mc_pending/schema-uncertain" ]] || return 1
+  IFS=' ' read -r sha app_image sidecar_image extra < "$mc_pending/identity" || return 1
+  [[ "$sha" =~ ^[a-f0-9]{40}$ && "$app_image" =~ ^sha256:[a-f0-9]{64}$ &&
+    "$sidecar_image" =~ ^sha256:[a-f0-9]{64}$ && -z "$extra" ]] || return 1
+  [[ "$(mc_image_id model-connector-recovery:app)" == "$app_image" &&
+    "$(mc_image_id model-connector-recovery:sidecar)" == "$sidecar_image" ]] || return 1
+  mc_restore_checkout "$sha" &&
+    mc_image_override recovery > "$mc_pending/recovery.json" &&
+    mc_known_services "$mc_pending/recovery.json" &&
+    mc_compose "$mc_pending/recovery.json" up -d --force-recreate --no-build --pull never &&
+    mc_wait_release "$sha" "$app_image" "$sidecar_image" &&
+    mc_runtime_settings &&
+    mc_schema_ready &&
+    mc_wait_release "$sha" "$app_image" "$sidecar_image" &&
+    mc_clear_pending || return 1
+  printf 'MC_DEPLOY_ROLLBACK_VERIFIED sha=%s image=%s sidecar=%s\n' "$sha" "$app_image" "$sidecar_image"
+}
+
+mc_prepare_recovery() {
+  local sha="$1" app_image="$2" sidecar_image="$3" staging
+  staging="$(mktemp -d "$mc_state/.snapshot.XXXXXXXX")" || return 1
+  if ! printf '%s %s %s\n' "$sha" "$app_image" "$sidecar_image" > "$staging/identity" ||
+    ! install -m 0600 "$mc_checkout/.env" "$staging/predecessor.env" ||
+    ! "$DOCKER" image tag "$app_image" model-connector-recovery:app ||
+    ! "$DOCKER" image tag "$sidecar_image" model-connector-recovery:sidecar ||
+    ! mv -T -- "$staging" "$mc_pending"; then
+    rm -f -- "$staging/identity" "$staging/predecessor.env"
+    rmdir -- "$staging"
+    return 1
+  fi
+}
+
+mc_before_cutover_failure() {
+  local predecessor="$1" message="$2"
+  mc_restore_checkout "$predecessor" && mc_clear_pending ||
+    die "$message; predecessor checkout restoration is unverified"
+  die "$message; serving containers unchanged"
+}
+
+mc_deploy_current() (
+  local candidate="$1" current predecessor app_image sidecar_image new_app new_sidecar migration=0 rc=0
+  mc_lock_release
+  [[ ! -e "$mc_pending" && ! -L "$mc_pending" ]] || die 'Model Connector recovery pending'
+  current="$(mc_main_tip)" || die 'cannot verify live main before preparation'
+  if [[ "$current" != "$candidate" ]]; then
+    printf 'MC_DEPLOY_SUPERSEDED sha=%s\n' "$candidate"
+    return
+  fi
+  require_clean_tracked_state "$mc_checkout" model-connector before-preparation
+  mc_known_services "" || die 'unexpected predecessor Compose services'
+  predecessor="$(mc_served_sha)" || die 'exact serving predecessor SHA unavailable'
+  [[ "$(head_sha model-connector)" == "$predecessor" ]] || die 'checkout differs from serving predecessor'
+  app_image="$(mc_running_image model-connector-model-connector-1)" || die 'serving app image unavailable'
+  sidecar_image="$(mc_running_image model-connector-codex-sidecar)" || die 'serving sidecar image unavailable'
+  [[ -f "$mc_checkout/.env" && ! -L "$mc_checkout/.env" && -O "$mc_checkout/.env" &&
+    "$(stat -c '%a' "$mc_checkout/.env")" == 600 ]] || die 'unsafe predecessor environment'
+  mc_public_git -C "$mc_checkout" fetch --no-tags --quiet "${REPOS[model-connector]}" refs/heads/main ||
+    die 'cannot fetch Model Connector main'
+  "$GIT" -C "$mc_checkout" cat-file -e "$candidate^{commit}" ||
+    die 'candidate unavailable after fetch'
+  "$GIT" -C "$mc_checkout" merge-base --is-ancestor "$predecessor" "$candidate" ||
+    die 'predecessor is outside candidate lineage'
+  "$GIT" -C "$mc_checkout" diff --quiet "$predecessor" "$candidate" -- prisma/migrations || rc=$?
+  case "$rc" in
+    0) ;;
+    1)
+      [[ -f "$mc_state/migration-approved" && ! -L "$mc_state/migration-approved" &&
+        -O "$mc_state/migration-approved" && "$(stat -c '%a' "$mc_state/migration-approved")" == 600 &&
+        "$(<"$mc_state/migration-approved")" == "$predecessor $candidate" ]] ||
+        die 'migration requires exact predecessor and candidate compatibility evidence'
+      migration=1 ;;
+    *) die 'cannot compare migration history' ;;
+  esac
+
+  mc_prepare_recovery "$predecessor" "$app_image" "$sidecar_image" ||
+    die 'cannot retain verified predecessor'
+  if ! "$GIT" -C "$mc_checkout" -c core.hooksPath=/dev/null checkout --quiet --detach "$candidate" ||
+    [[ "$(head_sha model-connector)" != "$candidate" ]] ||
+    ! "$GIT" -C "$mc_checkout" clean -qxdff -e node_modules ||
+    ! (install_env model-connector) ||
+    ! mc_image_override candidate > "$mc_pending/candidate.json" ||
+    ! mc_known_services "$mc_pending/candidate.json" ||
+    [[ ! -f "$mc_checkout/deploy/deploy.sh" || -L "$mc_checkout/deploy/deploy.sh" ]] ||
+    ! bash "$mc_checkout/deploy/deploy.sh" "$candidate" "$mc_pending/candidate.json" ||
+    ! new_app="$(mc_image_id model-connector-candidate:app)" ||
+    ! new_sidecar="$(mc_image_id model-connector-candidate:sidecar)"; then
+    mc_before_cutover_failure "$predecessor" 'Model Connector preparation failed'
+  fi
+  require_clean_tracked_state "$mc_checkout" model-connector before-cutover
+  current="$(mc_main_tip)" || mc_before_cutover_failure "$predecessor" 'cannot verify live main before cutover'
+  if [[ "$current" != "$candidate" ]]; then
+    mc_restore_checkout "$predecessor" && mc_clear_pending || die 'superseded checkout restoration failed'
+    printf 'MC_DEPLOY_SUPERSEDED sha=%s\n' "$candidate"
+    return
+  fi
+  if mc_compose "$mc_pending/candidate.json" up -d --no-build --pull never &&
+    mc_wait_release "$candidate" "$new_app" "$new_sidecar" && mc_runtime_settings; then
+    if ((migration)); then
+      # Keep the fence if the process is interrupted or migration fails.
+      : > "$mc_pending/schema-uncertain"
+      "$DOCKER" exec model-connector-model-connector-1 npx prisma migrate deploy ||
+        die 'migration failed; schema and recovery require operator verification'
+      rm -- "$mc_pending/schema-uncertain"
+    else
+      if ! mc_schema_ready; then
+        mc_restore_release || die 'candidate database schema unverified; predecessor recovery unverified'
+        die 'candidate database schema unverified; predecessor restored and verified'
+      fi
+    fi
+    if mc_wait_release "$candidate" "$new_app" "$new_sidecar" && mc_runtime_settings; then
+      mc_clear_pending || die 'cannot clear verified release fence'
+      printf 'MC_DEPLOY_VERIFIED sha=%s image=%s sidecar=%s\n' "$candidate" "$new_app" "$new_sidecar"
+      return
+    fi
+  fi
+  mc_restore_release || die 'Model Connector release failed; recovery unverified'
+  die 'Model Connector release failed; predecessor restored and verified'
+)
+
+mc_lock_release() {
+  local path mode
+  umask 077
+  mc_checkout="$(checkout_dir model-connector)"
+  mc_state="$STATE_ROOT/.model-connector-release"
+  for path in "$STATE_ROOT" "$mc_checkout" "$mc_checkout/.git"; do
+    [[ -d "$path" && ! -L "$path" && -O "$path" ]] || die 'unsafe Model Connector checkout'
+    mode="$(stat -c '%a' "$path")"
+    (( (8#$mode & 8#022) == 0 )) || die 'writable Model Connector checkout'
+  done
+  if [[ ! -e "$mc_state" && ! -L "$mc_state" ]]; then
+    mkdir -m 0700 -- "$mc_state" || [[ -d "$mc_state" ]] || die 'cannot create Model Connector release state'
+  fi
+  [[ -d "$mc_state" && ! -L "$mc_state" && -O "$mc_state" &&
+    "$(stat -c '%a' "$mc_state")" == 700 ]] || die 'unsafe Model Connector release state'
+  mc_pending="$mc_state/pending"
+  exec 9>"$mc_state/lock"
+  flock -n 9 || die 'another Model Connector release holds the lock'
+}
+
+mc_recover_current() (
+  mc_lock_release
+  [[ -d "$mc_pending" && ! -L "$mc_pending" ]] || die 'no pending Model Connector release'
+  mc_restore_release || die 'Model Connector operator recovery unverified'
+)
+
+usage='usage: <service> {sync <sha>|pull|build|up|ps|logs [n]|migrate|tag-rotate|tag-release|image-id|verify|rollback|promote|prune|freshness|smoke|env-get <KEY>|aggregate-readback|run-deploy|registry-login <user>|registry-logout|deploy-current <sha>|recover-current|kc-deploy <sha>|kc-upgrade <sha>|kc-status|kc-stop}'
 
 main() {
   [[ $# -ge 2 ]] || die "$usage"
   local svc action
   svc="$(validate_service "$1")"; action="$2"; shift 2
+  # Model Connector owns a single release boundary. Generic mutating verbs
+  # would bypass the exact-tip and recovery checks.
+  if [[ "$svc" == model-connector ]]; then
+    case "$action" in
+      deploy-current)
+        [[ $# -eq 1 ]] || die 'deploy-current takes one commit SHA'
+        local candidate
+        [[ "$1" =~ ^[a-f0-9]{40}$ ]] || die 'deploy-current requires a full lowercase SHA'
+        candidate="$1"
+        mc_deploy_current "$candidate"
+        return ;;
+      recover-current)
+        [[ $# -eq 0 && "$EUID" -eq 0 && "${SUDO_UID:-0}" == 0 && "${SUDO_USER:-root}" == root ]] ||
+          die 'recover-current requires direct root and no arguments'
+        mc_recover_current
+        return ;;
+      ps|logs|freshness) ;;
+      *) die 'Model Connector mutation requires deploy-current or direct root recovery' ;;
+    esac
+  fi
   if [[ "$svc" == knowledge-contract-scrutator ]]; then
     case "$action" in
       kc-deploy) [[ $# -eq 1 ]] || die 'kc-deploy takes one main sha'
