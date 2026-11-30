@@ -16,7 +16,10 @@ if [[ "$*" == *" down"* || "$*" == *" logs"* ]]; then
   echo 'destructive or disclosure command refused' >&2
   exit 99
 fi
-if [[ "$*" == *" build"* && "${FAIL_BUILD:-0}" == 1 ]]; then exit 17; fi
+if [[ "$*" == *" build" ]]; then
+  [[ "${MC_BUILD_SHA:-}" == "$EXPECTED_BUILD_SHA" ]]
+  [[ "${FAIL_BUILD:-0}" != 1 ]] || exit 17
+fi
 MOCK
 cat >"$fixture/bin/git" <<'MOCK'
 #!/usr/bin/env bash
@@ -28,7 +31,13 @@ export COMMANDS="$fixture/commands"
 sha="$(printf '%040d' 1)"
 override="$fixture/images.json"
 deploy() { bash "$fixture/repo/deploy/deploy.sh" "$sha" "$override"; }
+export EXPECTED_BUILD_SHA="$sha"
 : >"$COMMANDS"
+if bash "$fixture/repo/deploy/deploy.sh" "$(printf '%040d' 2)" "$override" >"$fixture/mismatch" 2>&1; then
+  echo 'FAIL build accepted a different checkout SHA' >&2; exit 1
+fi
+grep -Fq 'Candidate checkout mismatch' "$fixture/mismatch"
+[[ ! -s "$COMMANDS" ]]
 if FAIL_BUILD=1 deploy >"$fixture/fail-output" 2>&1; then
   echo 'FAIL build failure accepted' >&2; exit 1
 fi

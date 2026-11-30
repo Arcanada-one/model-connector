@@ -58,7 +58,7 @@ describe('buildInfo', () => {
     expect(dockerfile).toMatch(/^ARG MC_BUILD_SHA=/m);
     expect(dockerfile).toMatch(/^ENV MC_BUILD_SHA=\$MC_BUILD_SHA$/m);
     expect(compose).toMatch(/MC_BUILD_SHA: \$\{MC_BUILD_SHA:-\}/);
-    expect(deploy).toMatch(/MC_BUILD_SHA="\$\(git rev-parse HEAD/);
-    expect(deploy).toMatch(/^export MC_BUILD_SHA$/m);
+    expect(deploy).toContain('candidate="$1"');
+    expect(deploy).toMatch(/^MC_BUILD_SHA="\$candidate" docker compose /m);
   });
 });
