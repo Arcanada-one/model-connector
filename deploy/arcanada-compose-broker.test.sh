@@ -1782,6 +1782,10 @@ for arg; do
 done
 state="${0%/*}/state"
 served="$(<"$state/served")"
+if [[ "$url" == */health && -f "$state/health-response" ]]; then
+  cat "$state/health-response"
+  exit 0
+fi
 marker=""
 if [[ "$served" == "$TEST_OLD" && -e "$state/marked-predecessor" &&
       ! (-e "$state/recovery-started" && -e "$state/drop-recovery-markers") ]] ||
@@ -1882,6 +1886,10 @@ conversion_image_id() { cat "$STATE_ROOT/latest"; }
 conversion_running_image() { cat "$STATE_ROOT/running"; }
 date() { cat "$STATE_ROOT/clock"; }
 sleep() { :; }
+if [[ "${1:-}" == fixture-health-response ]]; then
+  conversion_health_json ''
+  exit
+fi
 main "$@"
 STUB
 sed -i 's|^readonly DOCKER=.*|readonly DOCKER=fake_docker|' "$conversion_test"
@@ -2077,3 +2085,51 @@ qualifying_caller 101.5 || caller_status=$?
 [[ "$caller_status" == 7 && "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" &&
    "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" && ! -e "$approval_root/recovery" ]]
 echo 'PASS conversion expiry, persisted marker agreement and caller-requested locked rollback fixtures'
+
+health_response="$TEST_CONVERSION_STATE/health-response"
+expect_conversion_health_refusal() {
+  local name="$1"
+  if bash "$conversion_test" fixture-health-response >"$conversion_fixture/health-output" ||
+     [[ -s "$conversion_fixture/health-output" ]]; then
+    echo "FAIL conversion health parser accepted $name" >&2
+    exit 1
+  fi
+  echo "PASS conversion health parser rejected $name"
+}
+
+printf '{"sample":{"value":true}}\n200' >"$health_response"
+[[ "$(bash "$conversion_test" fixture-health-response)" == '{"sample":{"value":true}}' ]]
+printf '{"sample":true,"sample":true}\n200' >"$health_response"
+expect_conversion_health_refusal 'identical duplicate members'
+printf '{"sample":{"value":true,"\\u0076alue":false}}\n200' >"$health_response"
+expect_conversion_health_refusal 'conflicting nested duplicate members with equivalent key spellings'
+printf '[{"sample":true}]\n200' >"$health_response"
+expect_conversion_health_refusal 'a non-object response'
+printf '{"sample":true} trailing\n200' >"$health_response"
+expect_conversion_health_refusal 'trailing garbage'
+printf '{"sample":true}\0\n200' >"$health_response"
+expect_conversion_health_refusal 'a raw NUL byte'
+printf '{"sample":NaN}\n200' >"$health_response"
+expect_conversion_health_refusal 'a non-JSON constant'
+rm -- "$health_response"
+
+prepare_conversion 101.6
+activate_conversion 101.6
+printf '{"sample":true,"sample":false}\n200' >"$health_response"
+conversion_refuse 'conversion candidate readiness was not verified' ci-runner-conversion confirm-current "$TEST_MAIN" 101.6 \
+  <<<synthetic-conversion-fixture-token
+expect_conversion_record awaiting-readback marked 101.6
+conversion_refuse 'conversion recovery was not verified' ci-runner-conversion rollback-current "$TEST_MAIN" 101.6 \
+  <<<synthetic-conversion-fixture-token
+expect_conversion_record pending marked 101.6
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" && "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+conversion_refuse 'conversion recovery was not verified' root recover-current
+expect_conversion_record pending marked 101.6
+if grep -Fq 'CONVERSION_ROLLBACK_VERIFIED' "$conversion_fixture/refusal"; then
+  echo 'FAIL conversion recovery advertised verification after invalid health' >&2
+  exit 1
+fi
+rm -- "$health_response"
+conversion_call root recover-current
+[[ ! -e "$approval_root/recovery" ]]
+echo 'PASS conversion confirm and recovery retain the record until health evidence verifies'

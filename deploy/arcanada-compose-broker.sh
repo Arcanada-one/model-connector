@@ -767,14 +767,44 @@ conversion_health_json() {
   local -a request=(--disable --noproxy '*' --proto '=http' --no-location --fail --silent
     --connect-timeout 2 --max-time 3 --max-filesize 16384 --write-out '\n%{http_code}'
     "http://127.0.0.1:52001/api/v1/health${suffix}")
-  if [[ "$suffix" == /database ]]; then
-    response="$(printf 'Authorization: Bearer %s\n' "$conversion_readiness_key" |
-      "$CURL" "${request[@]}" --header @-)" || return 1
-  else
-    response="$("$CURL" "${request[@]}")" || return 1
-  fi
-  [[ "${response##*$'\n'}" == 200 ]] || return 1
-  printf '%s' "${response%$'\n'*}"
+  # Validate raw bytes before shell capture, which discards NUL bytes, or jq,
+  # which collapses duplicate object members.
+  response="$(
+    if [[ "$suffix" == /database ]]; then
+      printf 'Authorization: Bearer %s\n' "$conversion_readiness_key" |
+        "$CURL" "${request[@]}" --header @-
+    else
+      "$CURL" "${request[@]}"
+    fi | /usr/bin/python3 -I -c '
+import json
+import sys
+
+def unique_members(pairs):
+    members = {}
+    for key, value in pairs:
+        if key in members:
+            raise ValueError("duplicate member")
+        members[key] = value
+    return members
+
+def reject_constant(_):
+    raise ValueError("invalid JSON constant")
+
+response = sys.stdin.buffer.read(16384 + len(b"\n200") + 1)
+body, separator, code = response.rpartition(b"\n")
+if not separator or code != b"200" or len(body) > 16384:
+    sys.exit(1)
+try:
+    document = json.loads(body.decode("utf-8"), object_pairs_hook=unique_members,
+                          parse_constant=reject_constant)
+except (ValueError, RecursionError):
+    sys.exit(1)
+if not isinstance(document, dict):
+    sys.exit(1)
+sys.stdout.buffer.write(body)
+'
+  )" || return 1
+  printf '%s' "$response"
 }
 
 conversion_served_sha() {
