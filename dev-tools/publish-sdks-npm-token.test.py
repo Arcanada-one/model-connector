@@ -13,10 +13,7 @@ import pathlib
 import sys
 import unittest
 
-try:
-    import yaml
-except ImportError:  # pragma: no cover - host may lack PyYAML
-    yaml = None
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "publish-sdks.yml"
@@ -33,7 +30,6 @@ def _runs_on_values(raw: object) -> list[str]:
     raise AssertionError(f"unexpected runs-on shape: {raw!r}")
 
 
-@unittest.skipUnless(yaml is not None, "PyYAML required")
 class PublishSdksNpmTokenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -135,6 +131,23 @@ class PublishSdksNpmTokenTests(unittest.TestCase):
         self.assertIn("github.repository", str(build.get("if")))
         self.assertNotIn("secrets.NPM_TOKEN", dumped)
         self.assertNotIn("NODE_AUTH_TOKEN", dumped)
+
+    def test_contract_runs_in_tokenless_pull_request_build(self) -> None:
+        build = self.doc["jobs"]["build-ts"]
+        contract_steps = [
+            step
+            for step in build["steps"]
+            if "dev-tools/publish-sdks-npm-token.test.py" in step.get("run", "")
+        ]
+        self.assertEqual(len(contract_steps), 1)
+        step = contract_steps[0]
+        self.assertEqual(step.get("if"), "github.event_name == 'pull_request'")
+        self.assertNotIn("secrets.", yaml.dump(step))
+        self.assertNotIn("environment", build)
+        on = self.doc.get("on") or self.doc[True]
+        self.assertIn(
+            "dev-tools/publish-sdks-npm-token.test.py", on["pull_request"]["paths"]
+        )
 
     def test_red_control_detects_ubuntu_latest(self) -> None:
         fake = {"jobs": {"publish-ts": {"runs-on": "ubuntu-latest"}}}
