@@ -591,21 +591,26 @@ require_clean_tracked_state() {
 # BROKER_SYNC_PASS is printed.
 cmd_sync() {
   local svc="$1" sha="$2" freshness="${3:-}" dir
+  local -a git_transport=("$GIT")
+  if [[ "$svc" == doc-md-html ]]; then
+    # This applies to the initial clone as well as every subsequent fetch.
+    git_transport+=(-c http.followRedirects=false)
+  fi
   dir="$(checkout_dir "$svc")"
   [[ -z "${AUTH[$svc]+set}" ]] || read_fetch_credential
   if [[ ! -d "$dir/.git" ]]; then
     install -d -m 0755 -o root -g root "$STATE_ROOT"
-    "$GIT" clone --quiet "${REPOS[$svc]}" "$dir"
+    "${git_transport[@]}" clone --quiet "${REPOS[$svc]}" "$dir"
   fi
   require_clean_tracked_state "$dir" "$svc" before-checkout
   if [[ "$svc" == doc-md-html && "$freshness" == current ]]; then
     # Use the compiled origin and a fresh ref for this transaction.
-    "$GIT" -C "$dir" -c http.followRedirects=false fetch --quiet --no-tags \
+    "${git_transport[@]}" -C "$dir" fetch --quiet --no-tags \
       "${REPOS[$svc]}" '+refs/heads/main:refs/remotes/origin/main'
     [[ "$("$GIT" -C "$dir" rev-parse --verify refs/remotes/origin/main)" == "$sha" ]] ||
       die 'refusing: requested commit is no longer the main tip'
   else
-    "$GIT" -C "$dir" fetch --quiet origin main
+    "${git_transport[@]}" -C "$dir" fetch --quiet origin main
   fi
   "$GIT" -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null || die 'sha not found after fetch'
   "$GIT" -C "$dir" merge-base --is-ancestor "$sha" origin/main ||
