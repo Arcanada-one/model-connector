@@ -767,7 +767,7 @@ class ArmEvidence(unittest.TestCase):
 
 
 class ProgramDisposableStoreContract(unittest.TestCase):
-    PROGRAM_WORKFLOW_BLOB = '00201ab5d083b199caccd94afeca945322275b12'
+    PROGRAM_WORKFLOW_BLOB = '8813746a06478bf2de69b67d1e5e4125a3ef6bd7'
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='program-store-contract-')
@@ -823,6 +823,13 @@ class ProgramDisposableStoreContract(unittest.TestCase):
 """
         return subprocess.run(['/bin/bash', '-e', '-o', 'pipefail'], input=header + self.bash_block + emit,
                               cwd=ROOT, env=env, text=True, capture_output=True, timeout=10)
+
+    def test_workflow_pin_refuses_byte_drift(self):
+        workflow = ROOT / '.github/workflows/graph-admission.yml'
+        mutated = self.runner_temp / 'graph-admission.yml'
+        mutated.write_bytes(workflow.read_bytes() + b'\n# fixture mutation\n')
+        with self.assertRaisesRegex(AssertionError, 'workflow differs from the pinned blob'):
+            self.verified_program_workflow(mutated)
 
     def test_pinned_program_binding_accepts_and_refuses_job_drift(self):
         source = os.environ.get('MC_TEST_PINNED_PROGRAM_WORKFLOW')
