@@ -15,5 +15,5 @@ ci-runner ALL=(root) NOPASSWD: /usr/local/sbin/arcanada-compose-broker
 # account that can deploy on that machine.
 ci-runner-deploy ALL=(root) NOPASSWD: /usr/local/sbin/arcanada-compose-broker
 
-# Conversion activation uses a distinct runner account and fixed operation scope.
-ci-runner-conversion ALL=(root) NOPASSWD: /usr/local/sbin/arcanada-compose-broker ^document-conversion (current-status|activate-current) [0-9a-f]{40} [1-9][0-9]{0,19}[.][1-9][0-9]{0,9}$
+# Conversion uses a distinct runner account and exact transaction operations.
+ci-runner-conversion ALL=(root) NOPASSWD:NOLOG_INPUT: /usr/local/sbin/arcanada-compose-broker ^document-conversion (current-status|begin-current|confirm-current|rollback-current) [0-9a-f]{40} [1-9][0-9]{0,19}[.][1-9][0-9]{0,9}$

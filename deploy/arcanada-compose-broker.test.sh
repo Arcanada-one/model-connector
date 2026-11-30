@@ -1783,8 +1783,14 @@ done
 state="${0%/*}/state"
 served="$(<"$state/served")"
 marker=""
-if [[ "$served" != "$TEST_OLD" && ! -e "$state/missing-candidate-marker" ]]; then
+if [[ "$served" == "$TEST_OLD" && -e "$state/marked-predecessor" &&
+      ! (-e "$state/recovery-started" && -e "$state/drop-recovery-markers") ]] ||
+   [[ "$served" != "$TEST_OLD" && ! -e "$state/missing-candidate-marker" ]]; then
   marker=",\"commit\":\"$served\""
+fi
+database_marker="$marker"
+if [[ "$served" == "$TEST_OLD" && -e "$state/mixed-predecessor-markers" ]]; then
+  database_marker=""
 fi
 case "$url" in
   http://127.0.0.1:52001/api/v1/health)
@@ -1805,7 +1811,7 @@ case "$url" in
     if [[ "$served" == "$TEST_OLD" && -e "$state/recovery-started" && -e "$state/bad-recovery" ]]; then
       printf '{"status":"failed"}\n503'
     else
-      printf '{"status":"ok"%s}\n200' "$marker"
+      printf '{"status":"ok"%s}\n200' "$database_marker"
     fi ;;
   *) exit 99 ;;
 esac
@@ -1900,11 +1906,19 @@ conversion_refuse() {
 prepare_conversion() {
   conversion_call root prepare-current "$TEST_MAIN" "$1" <<<synthetic-conversion-fixture-token
 }
+runner_transaction() {
+  conversion_call ci-runner-conversion "$1" "$TEST_MAIN" "$2" <<<synthetic-conversion-fixture-token
+}
 activate_conversion() {
-  conversion_call ci-runner-conversion activate-current "$TEST_MAIN" "$1" <<<synthetic-conversion-fixture-token
+  runner_transaction begin-current "$1"
 }
 reject_activation() {
-  conversion_refuse "$1" ci-runner-conversion activate-current "$TEST_MAIN" "$2" <<<synthetic-conversion-fixture-token
+  conversion_refuse "$1" ci-runner-conversion begin-current "$TEST_MAIN" "$2" <<<synthetic-conversion-fixture-token
+}
+expect_conversion_record() {
+  local digest
+  digest="$(printf %s synthetic-conversion-fixture-token | sha256sum)"
+  [[ "$(<"$approval_root/recovery")" == "$1 $TEST_OLD $old_image $2 $TEST_MAIN $TEST_IMAGE $3 ${digest%% *}" ]]
 }
 seed_predecessor() {
   printf '%s' "$TEST_MAIN" >"$TEST_CONVERSION_STATE/tip"
@@ -1913,9 +1927,11 @@ seed_predecessor() {
   printf '%s' 1000 >"$TEST_CONVERSION_STATE/clock"
 }
 
-[[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V2 disabled' ]]
+[[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V3 disabled' ]]
 conversion_refuse 'conversion deployment disabled' root prepare-current "$TEST_MAIN" 101.1
-conversion_refuse 'dedicated conversion runner required' ci-runner-deploy activate-current "$TEST_MAIN" 101.1
+conversion_refuse 'dedicated conversion runner required' ci-runner-deploy begin-current "$TEST_MAIN" 101.1
+conversion_refuse 'dedicated conversion runner required' ci-runner-deploy rollback-current "$TEST_MAIN" 101.1
+conversion_refuse 'unsupported conversion operation' ci-runner-conversion activate-current "$TEST_MAIN" 101.1
 conversion_refuse 'direct Root operation required' ci-runner-conversion prepare-current "$TEST_MAIN" 101.1
 conversion_refuse 'direct Root operation required' ci-runner-conversion recover-current
 if SUDO_USER=ci-runner-conversion bash "$conversion_test" model-connector ps >"$conversion_fixture/other" 2>&1; then
@@ -1932,7 +1948,7 @@ conversion_refuse 'conversion request no longer matches live main' root prepare-
 rm -- "$TEST_CONVERSION_STATE/advance-while-building"
 seed_predecessor
 prepare_conversion 101.1
-[[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V2 ready' ]]
+[[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V3 ready' ]]
 reject_activation 'no current conversion approval' 101.2
 chmod 0644 "$conversion_fixture/env/document-conversion.readiness"
 reject_activation 'conversion readiness credential missing or unsafe' 101.1
@@ -1959,14 +1975,19 @@ reject_activation 'conversion approval expired or changed before cutover' 101.1
 rm -- "$TEST_CONVERSION_STATE/advance-at-cutover"
 printf '%s' 1899 >"$TEST_CONVERSION_STATE/clock"
 activate_conversion 101.1
-reject_activation 'no current conversion approval' 101.1
+reject_activation 'unresolved conversion recovery' 101.1
 [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_MAIN" ]]
-[[ "$(<"$approval_root/recovery")" == "verified $TEST_OLD $old_image" ]]
+expect_conversion_record awaiting-readback unmarked 101.1
+runner_transaction confirm-current 101.1
+expect_conversion_record verified unmarked 101.1
+reject_activation 'no current conversion approval' 101.1
+conversion_refuse 'no unresolved conversion transaction for this attempt' ci-runner-conversion rollback-current "$TEST_MAIN" 101.1 \
+  <<<synthetic-conversion-fixture-token
 touch "$TEST_CONVERSION_STATE/bad-manual-recovery"
 conversion_refuse 'conversion recovery was not verified' root recover-current
 [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
 [[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
-[[ "$(<"$approval_root/recovery")" == "pending $TEST_OLD $old_image" ]]
+expect_conversion_record pending unmarked 101.1
 conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.2 \
   <<<synthetic-conversion-fixture-token
 rm -- "$TEST_CONVERSION_STATE/bad-manual-recovery" "$TEST_CONVERSION_STATE/recovery-started"
@@ -1981,7 +2002,7 @@ touch "$TEST_CONVERSION_STATE/bad-release" "$TEST_CONVERSION_STATE/bad-recovery"
 reject_activation 'conversion deployment failed and recovery was not verified' 101.2
 [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
 [[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
-[[ "$(<"$approval_root/recovery")" == "pending $TEST_OLD $old_image" ]]
+expect_conversion_record pending unmarked 101.2
 conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.3 \
   <<<synthetic-conversion-fixture-token
 rm -- "$TEST_CONVERSION_STATE/bad-recovery"
@@ -1995,4 +2016,64 @@ prepare_conversion 101.3
 touch "$TEST_CONVERSION_STATE/missing-candidate-marker"
 reject_activation 'conversion deployment failed; predecessor restored and verified' 101.3
 [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" && ! -e "$approval_root/recovery" ]]
-echo 'PASS conversion expiry boundary, scoped transport and functional recovery interlock fixtures'
+rm -- "$TEST_CONVERSION_STATE/missing-candidate-marker" "$TEST_CONVERSION_STATE/recovery-started"
+
+prepare_conversion 101.4
+touch "$TEST_CONVERSION_STATE/marked-predecessor" "$TEST_CONVERSION_STATE/mixed-predecessor-markers"
+starts_before="$(<"$TEST_CONVERSION_STATE/starts")"
+reject_activation 'serving conversion predecessor failed functional readiness' 101.4
+[[ "$(<"$TEST_CONVERSION_STATE/starts")" == "$starts_before" && ! -e "$approval_root/recovery" ]]
+rm -- "$TEST_CONVERSION_STATE/mixed-predecessor-markers"
+activate_conversion 101.4
+expect_conversion_record awaiting-readback marked 101.4
+touch "$TEST_CONVERSION_STATE/bad-release"
+conversion_refuse 'conversion candidate readiness was not verified' ci-runner-conversion confirm-current "$TEST_MAIN" 101.4 \
+  <<<synthetic-conversion-fixture-token
+expect_conversion_record awaiting-readback marked 101.4
+rm -- "$TEST_CONVERSION_STATE/bad-release"
+conversion_refuse 'no unresolved conversion transaction for this attempt' ci-runner-conversion rollback-current "$TEST_MAIN" 101.5 \
+  <<<synthetic-conversion-fixture-token
+conversion_refuse 'conversion transaction credential mismatch' ci-runner-conversion rollback-current "$TEST_MAIN" 101.4 \
+  <<<synthetic-different-fixture-token
+(
+  flock -n 9
+  conversion_refuse 'another conversion operation holds the lock' ci-runner-conversion rollback-current "$TEST_MAIN" 101.4
+) 9>"$approval_root/lock"
+
+# A separate caller readback fails after the broker reported a successful start.
+# It must request rollback, while the call itself remains a failed deployment.
+qualifying_caller() {
+  local attempt="$1"
+  activate_conversion "$attempt" || return "$?"
+  if [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_MAIN" &&
+        ! -e "$TEST_CONVERSION_STATE/caller-readback-unready" ]]; then
+    runner_transaction confirm-current "$attempt" || return "$?"
+  else
+    runner_transaction rollback-current "$attempt" || return "$?"
+    return 7
+  fi
+}
+
+# Make the caller's independent readback failure exercise the opened transaction.
+touch "$TEST_CONVERSION_STATE/drop-recovery-markers"
+conversion_refuse 'conversion recovery was not verified' ci-runner-conversion rollback-current "$TEST_MAIN" 101.4 \
+  <<<synthetic-conversion-fixture-token
+expect_conversion_record pending marked 101.4
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" && "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.5 \
+  <<<synthetic-conversion-fixture-token
+rm -- "$TEST_CONVERSION_STATE/drop-recovery-markers"
+touch "$TEST_CONVERSION_STATE/mixed-predecessor-markers"
+conversion_refuse 'conversion recovery was not verified' root recover-current
+expect_conversion_record pending marked 101.4
+rm -- "$TEST_CONVERSION_STATE/mixed-predecessor-markers"
+runner_transaction rollback-current 101.4
+[[ ! -e "$approval_root/recovery" ]]
+
+prepare_conversion 101.5
+touch "$TEST_CONVERSION_STATE/caller-readback-unready"
+caller_status=0
+qualifying_caller 101.5 || caller_status=$?
+[[ "$caller_status" == 7 && "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" &&
+   "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" && ! -e "$approval_root/recovery" ]]
+echo 'PASS conversion expiry, persisted marker agreement and caller-requested locked rollback fixtures'

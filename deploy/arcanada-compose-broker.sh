@@ -783,26 +783,32 @@ conversion_served_sha() {
       .commit | strings | select(test("\\A[0-9a-f]{40}\\z"))' 2>/dev/null
 }
 
-conversion_release_ready() {
-  local sha="$1" image="$2" legacy="$3"
+conversion_probe_mode() {
+  local endpoint="$1" sha="$2"
+  conversion_health_json "$endpoint" |
+    /usr/bin/jq -ers --arg endpoint "$endpoint" --arg sha "$sha" '
+      select(length == 1) | .[0] | select(.status == "ok") |
+      select($endpoint == "/database" or (.check == "synthetic_conversion" and .pair == "markdown->markdown")) |
+      if .commit == $sha then "marked" elif has("commit") | not then "unmarked" else empty end
+    ' 2>/dev/null
+}
+
+conversion_release_mode() {
+  local sha="$1" image="$2" conversion database
   [[ "$(conversion_running_image)" == "$image" && "$(conversion_served_sha)" == "$sha" ]] &&
-    conversion_health_json /conversion |
-    /usr/bin/jq -es --arg sha "$sha" --argjson legacy "$legacy" '
-      length == 1 and (.[0] | .status == "ok" and .check == "synthetic_conversion" and
-      .pair == "markdown->markdown" and (.commit == $sha or ($legacy and (has("commit") | not))))
-    ' >/dev/null 2>&1 &&
-    conversion_health_json /database |
-    /usr/bin/jq -es --arg sha "$sha" --argjson legacy "$legacy" '
-      length == 1 and (.[0] | .status == "ok" and
-      (.commit == $sha or ($legacy and (has("commit") | not))))
-    ' >/dev/null 2>&1 &&
-    [[ "$(conversion_served_sha)" == "$sha" && "$(conversion_running_image)" == "$image" ]]
+    conversion="$(conversion_probe_mode /conversion "$sha")" &&
+    database="$(conversion_probe_mode /database "$sha")" &&
+    [[ "$conversion" == "$database" &&
+       "$(conversion_served_sha)" == "$sha" && "$(conversion_running_image)" == "$image" ]] || return 1
+  printf '%s\n' "$conversion"
 }
 
 conversion_wait_ready() {
-  local sha="$1" image="$2" legacy="$3" try
+  local sha="$1" image="$2" minimum="$3" try observed
   for ((try=0; try<15; try++)); do
-    if conversion_release_ready "$sha" "$image" "$legacy"; then
+    if observed="$(conversion_release_mode "$sha" "$image")" &&
+      [[ "$observed" == marked || "$observed" == "$minimum" ]]; then
+      printf '%s\n' "$observed"
       return 0
     fi
     if ((try < 14)); then sleep 2; fi
@@ -816,32 +822,51 @@ conversion_start() (
   BUILD_SHA="$sha" "$DOCKER" "${COMPOSE_ARGV[@]}" up -d --force-recreate --no-build --pull never
 )
 
-conversion_record_state() {
-  local status="$1" sha="$2" image="$3" pending
-  pending="$(mktemp "$conversion_state/.recovery.XXXXXXXX")" || return 1
-  printf '%s %s %s\n' "$status" "$sha" "$image" >"$pending" && mv -T -- "$pending" "$conversion_state/recovery"
+conversion_record_line() {
+  printf '%s %s %s %s %s %s %s %s\n' "$1" "$recovery_sha" "$recovery_image" "$recovery_mode" \
+    "$candidate_sha" "$candidate_image" "$candidate_attempt" "$candidate_token_digest"
 }
 
+conversion_record_state() (
+  local record
+  record="$(mktemp "$conversion_state/.recovery.XXXXXXXX")" || return 1
+  trap 'rm -f -- "$record"' EXIT
+  conversion_record_line "$1" >"$record" && mv -T -- "$record" "$conversion_state/recovery"
+)
+
 conversion_read_recovery() {
-  local file="$conversion_state/recovery" extra
+  local file="$conversion_state/recovery" record extra
   [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%a' "$file")" == 0:600 ]] || return 1
-  IFS=' ' read -r recovery_status recovery_sha recovery_image extra <"$file" || return 1
-  [[ "$recovery_status" =~ ^(pending|verified)$ && "$recovery_sha" =~ ^[0-9a-f]{40}$ &&
-      "$recovery_image" =~ ^sha256:[0-9a-f]{64}$ && -z "$extra" ]]
+  record="$(<"$file")"
+  [[ "$record" != *$'\n'* ]] &&
+    IFS=' ' read -r recovery_status recovery_sha recovery_image recovery_mode \
+      candidate_sha candidate_image candidate_attempt candidate_token_digest extra <<<"$record" || return 1
+  [[ "$recovery_status" =~ ^(pending|awaiting-readback|verified)$ &&
+     "$recovery_sha" =~ ^[0-9a-f]{40}$ && "$recovery_image" =~ ^sha256:[0-9a-f]{64}$ &&
+     "$recovery_mode" =~ ^(marked|unmarked)$ && "$candidate_sha" =~ ^[0-9a-f]{40}$ &&
+     "$candidate_image" =~ ^sha256:[0-9a-f]{64}$ && "$candidate_attempt" =~ ^[1-9][0-9]{0,19}\.[1-9][0-9]{0,9}$ &&
+     "$candidate_token_digest" =~ ^[0-9a-f]{64}$ && -z "$extra" ]]
+}
+
+conversion_token_digest() {
+  local digest
+  digest="$(printf '%s' "$conversion_token" | /usr/bin/sha256sum)" || return 1
+  printf '%s\n' "${digest%% *}"
 }
 
 conversion_restore() {
-  local dir="$1"
-  conversion_record_state pending "$recovery_sha" "$recovery_image" || return 1
+  local dir="$1" observed
+  conversion_record_state pending || return 1
   rm -f -- "$conversion_state/approval" || return 1
   require_clean_tracked_state "$dir" document-conversion before-rollback
   sync_verified_checkout document-conversion "$recovery_sha" "$dir" || return 1
   [[ "$("$DOCKER" image inspect "$conversion_stem-api:recovery-${recovery_image#sha256:}" --format '{{.Id}}')" == "$recovery_image" ]] ||
     return 1
   "$DOCKER" image tag "$recovery_image" "$conversion_stem-api:latest" || return 1
-  conversion_start "$recovery_sha" && conversion_wait_ready "$recovery_sha" "$recovery_image" true || return 1
+  conversion_start "$recovery_sha" &&
+    observed="$(conversion_wait_ready "$recovery_sha" "$recovery_image" "$recovery_mode")" || return 1
   rm -- "$conversion_state/recovery" || return 1
-  printf 'CONVERSION_ROLLBACK_VERIFIED sha=%s image=%s\n' "$recovery_sha" "$recovery_image"
+  printf 'CONVERSION_ROLLBACK_VERIFIED sha=%s image=%s readiness=%s\n' "$recovery_sha" "$recovery_image" "$observed"
 }
 
 conversion_dispatch() (
@@ -849,12 +874,13 @@ conversion_dispatch() (
   set +a
   unset conversion_token conversion_readiness_key
   local conversion_token='' conversion_readiness_key='' conversion_state conversion_stem conversion_origin
-  local recovery_status recovery_sha recovery_image
+  local recovery_status recovery_sha recovery_image recovery_mode
+  local candidate_sha candidate_image candidate_attempt candidate_token_digest
   local action="$1" sha attempt image pending dir approval rechecked now
   shift
   case "$action" in
     prepare-current|recover-current) conversion_root_operator ;;
-    current-status|activate-current)
+    current-status|begin-current|confirm-current|rollback-current)
       [[ "${SUDO_USER:-}" == ci-runner-conversion ]] || die 'dedicated conversion runner required' ;;
     *) die 'unsupported conversion operation' ;;
   esac
@@ -869,12 +895,12 @@ conversion_dispatch() (
   fi
   if [[ "$action" == current-status ]]; then
     if ! conversion_enabled; then
-      echo 'CONVERSION_CURRENT_V2 disabled'
+      echo 'CONVERSION_CURRENT_V3 disabled'
     elif image="$(conversion_live_approval "$sha" "$attempt")"; then
-      echo 'CONVERSION_CURRENT_V2 ready'
+      echo 'CONVERSION_CURRENT_V3 ready'
     else
       [[ "$?" -eq 1 ]] || die 'cannot read conversion approval'
-      echo 'CONVERSION_CURRENT_V2 pending'
+      echo 'CONVERSION_CURRENT_V3 pending'
     fi
     return
   fi
@@ -887,6 +913,26 @@ conversion_dispatch() (
     conversion_read_recovery || die 'no valid conversion recovery record'
     conversion_load_readiness_key
     conversion_restore "$dir" || die 'conversion recovery was not verified'
+    return
+  fi
+  if [[ "$action" == confirm-current || "$action" == rollback-current ]]; then
+    conversion_read_recovery || die 'no valid conversion recovery record'
+    [[ "$recovery_status" != verified && "$candidate_sha" == "$sha" && "$candidate_attempt" == "$attempt" ]] ||
+      die 'no unresolved conversion transaction for this attempt'
+    conversion_read_token
+    [[ "$(conversion_token_digest)" == "$candidate_token_digest" ]] || die 'conversion transaction credential mismatch'
+    unset conversion_token
+    conversion_load_readiness_key
+    if [[ "$action" == rollback-current ]]; then
+      conversion_restore "$dir" || die 'conversion recovery was not verified'
+      return
+    fi
+    conversion_enabled || die 'conversion deployment disabled'
+    [[ "$recovery_status" == awaiting-readback ]] || die 'conversion transaction requires recovery'
+    [[ "$(conversion_release_mode "$sha" "$candidate_image")" == marked ]] ||
+      die 'conversion candidate readiness was not verified'
+    conversion_record_state verified || die 'cannot finalize conversion transaction'
+    printf 'CONVERSION_CONFIRMED sha=%s image=%s\n' "$sha" "$candidate_image"
     return
   fi
   conversion_enabled || die 'conversion deployment disabled'
@@ -922,15 +968,18 @@ conversion_dispatch() (
   [[ "$recovery_image" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid serving conversion image'
   "$GIT" -C "$dir" merge-base --is-ancestor "$recovery_sha" "$sha" ||
     die 'serving conversion predecessor is not in the approved lineage'
-  local legacy=false
-  if [[ "$recovery_sha" != "$sha" ]]; then legacy=true; fi
-  conversion_release_ready "$recovery_sha" "$recovery_image" "$legacy" ||
+  recovery_mode="$(conversion_release_mode "$recovery_sha" "$recovery_image")" &&
+    [[ "$recovery_mode" == marked || "$recovery_sha" != "$sha" ]] ||
     die 'serving conversion predecessor failed functional readiness'
+  candidate_sha="$sha"
+  candidate_image="$image"
+  candidate_attempt="$attempt"
+  candidate_token_digest="$(conversion_token_digest)" || die 'cannot bind conversion transaction credential'
   # Pin the serving image before cutover, after confirming the approved image.
   "$DOCKER" image tag "$recovery_image" "$conversion_stem-api:recovery-${recovery_image#sha256:}"
   pending="$(mktemp "$conversion_state/.recovery.XXXXXXXX")"
   trap 'rm -f -- "$pending"' EXIT
-  printf 'pending %s %s\n' "$recovery_sha" "$recovery_image" >"$pending"
+  conversion_record_line pending >"$pending"
   conversion_assert_main "$sha"
   unset conversion_token
   [[ "$(conversion_image_id)" == "$image" ]] || die 'prepared conversion image changed'
@@ -939,10 +988,11 @@ conversion_dispatch() (
   rm -- "$conversion_state/approval"
   mv -T -- "$pending" "$conversion_state/recovery"
   trap - EXIT
-  if conversion_start "$sha" && conversion_wait_ready "$sha" "$image" false; then
-    conversion_record_state verified "$recovery_sha" "$recovery_image"
-    printf 'CONVERSION_ACTIVATED sha=%s image=%s\n' "$sha" "$image"
-    return
+  if conversion_start "$sha" && conversion_wait_ready "$sha" "$image" marked >/dev/null; then
+    if conversion_record_state awaiting-readback; then
+      printf 'CONVERSION_AWAITING_READBACK sha=%s image=%s\n' "$sha" "$image"
+      return
+    fi
   fi
   conversion_restore "$dir" || die 'conversion deployment failed and recovery was not verified'
   die 'conversion deployment failed; predecessor restored and verified'
