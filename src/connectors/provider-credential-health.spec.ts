@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CursorConnector } from './cursor/cursor.connector';
 import {
   ProviderCredentialHealthService,
   type CredentialHealthDeps,
@@ -138,8 +139,82 @@ describe('ProviderCredentialHealthService', () => {
     const service = new ProviderCredentialHealthService(deps({ runCommand }));
 
     await expect(service.check('claude-code')).resolves.toMatchObject({ state: 'missing' });
-    expect(runCommand).toHaveBeenCalledWith('claude', ['auth', 'status']);
+    expect(runCommand).toHaveBeenCalledWith('claude', ['auth', 'status'], {});
   });
+
+  it('passes only the expected provider environment to CLI status commands', async () => {
+    const runCommand = vi.fn(async () => ({ code: 1, stdout: '' }));
+    const service = new ProviderCredentialHealthService(
+      deps({
+        runCommand,
+        env: {
+          HOME: '/fixture/home',
+          CLAUDE_CONFIG_DIR: '/fixture/claude',
+          CURSOR_API_KEY: 'fixture-cursor',
+          STATS_READ_TOKEN: 'fixture-stats',
+        },
+      }),
+    );
+
+    await service.checkAdvertised(['claude-code', 'cursor']);
+
+    expect(runCommand).toHaveBeenCalledWith('claude', ['auth', 'status'], {
+      HOME: '/fixture/home',
+      CLAUDE_CONFIG_DIR: '/fixture/claude',
+    });
+    expect(runCommand).toHaveBeenCalledWith('cursor-agent', ['status'], {
+      HOME: '/fixture/home',
+      CURSOR_API_KEY: 'fixture-cursor',
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves the saved Cursor profile for execution and status',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'mc-cursor-auth-'));
+      const binary = join(dir, 'cursor-agent');
+      const profile = {
+        CURSOR_CONFIG_DIR: join(dir, 'profile'),
+        DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(dir, 'session-bus')}`,
+        GNOME_KEYRING_CONTROL: join(dir, 'keyring'),
+      };
+      const excluded = [
+        'CURSOR_API_KEY',
+        'STATS_READ_TOKEN',
+        'DATABASE_URL',
+        'CODEX_VAULT_SECRET_ID',
+      ];
+      try {
+        await writeFile(
+          binary,
+          `#!${process.execPath}
+const profile = ${JSON.stringify(profile)};
+const excluded = ${JSON.stringify(excluded)};
+const matches = Object.entries(profile).every(([key, value]) => process.env[key] === value);
+if (!matches || excluded.some((key) => Object.hasOwn(process.env, key))) process.exit(1);
+if (process.argv[2] === 'status') console.log('authenticated');
+else console.log(JSON.stringify({ result: 'saved profile' }));
+`,
+          { mode: 0o700 },
+        );
+        vi.stubEnv('CURSOR_BINARY_PATH', binary);
+        vi.stubEnv('CURSOR_API_KEY', undefined);
+        for (const [key, value] of Object.entries(profile)) vi.stubEnv(key, value);
+        for (const key of excluded.slice(1)) vi.stubEnv(key, 'fixture');
+
+        await expect(new CursorConnector().execute({ prompt: 'fixture' })).resolves.toMatchObject({
+          status: 'success',
+          result: 'saved profile',
+        });
+        await expect(new ProviderCredentialHealthService().check('cursor')).resolves.toMatchObject({
+          state: 'ready',
+        });
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('accepts authenticated Claude and Cursor status probes without exposing command output', async () => {
     const runCommand = vi
