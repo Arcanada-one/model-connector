@@ -731,16 +731,16 @@ conversion_assert_main() {
   [[ "$observed" == "$sha"$'\t'refs/heads/main ]] || die 'conversion request no longer matches live main'
 }
 
-conversion_prepared_image() {
+conversion_live_approval() {
   local expected_sha="$1" expected_attempt="$2" sha attempt expires image extra now
   local file="$conversion_state/approval"
   [[ -e "$file" || -L "$file" ]] || return 1
   [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%a' "$file")" == 0:600 ]] || return 2
   IFS=' ' read -r sha attempt expires image extra <"$file" || return 2
   [[ "$expires" =~ ^[1-9][0-9]{0,9}$ && "$image" =~ ^sha256:[0-9a-f]{64}$ && -z "$extra" ]] || return 2
-  now="$(date +%s)" || return 2
+  now="$(date +%s)" && [[ "$now" =~ ^[0-9]{1,10}$ ]] || return 2
   [[ "$sha" == "$expected_sha" && "$attempt" == "$expected_attempt" && "$now" -lt "$expires" ]] || return 1
-  printf '%s\n' "$image"
+  printf '%s %s\n' "$image" "$expires"
 }
 
 conversion_image_id() {
@@ -751,20 +751,58 @@ conversion_running_image() {
   "$DOCKER" inspect --type container "$conversion_stem-api" --format '{{if .State.Running}}{{.Image}}{{end}}'
 }
 
+conversion_load_readiness_key() {
+  local file="$ENV_ROOT/document-conversion.readiness"
+  local -a key_lines
+  [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%a' -- "$file")" == 0:600 ]] ||
+    die 'conversion readiness credential missing or unsafe'
+  mapfile -t -n 2 key_lines <"$file" || die 'cannot read conversion readiness credential'
+  [[ "${#key_lines[@]}" == 1 && "${#key_lines[0]}" -le 512 &&
+    "${key_lines[0]}" =~ ^[A-Za-z0-9._~+/-]+=*$ ]] || die 'invalid conversion readiness credential'
+  conversion_readiness_key="${key_lines[0]}"
+}
+
+conversion_health_json() {
+  local suffix="$1" response
+  local -a request=(--disable --noproxy '*' --proto '=http' --no-location --fail --silent
+    --connect-timeout 2 --max-time 3 --max-filesize 16384 --write-out '\n%{http_code}'
+    "http://127.0.0.1:52001/api/v1/health${suffix}")
+  if [[ "$suffix" == /database ]]; then
+    response="$(printf 'Authorization: Bearer %s\n' "$conversion_readiness_key" |
+      "$CURL" "${request[@]}" --header @-)" || return 1
+  else
+    response="$("$CURL" "${request[@]}")" || return 1
+  fi
+  [[ "${response##*$'\n'}" == 200 ]] || return 1
+  printf '%s' "${response%$'\n'*}"
+}
+
 conversion_served_sha() {
-  local body
-  body="$("$CURL" --disable --noproxy '*' --proto '=http' --no-location --fail --silent --show-error \
-    --connect-timeout 2 --max-time 3 --max-filesize 16384 --write-out '\n%{http_code}' \
-    http://127.0.0.1:52001/api/v1/health)" || return 1
-  [[ "${body##*$'\n'}" == 200 ]] || return 1
-  /usr/bin/jq -ers 'select(length == 1) | .[0] | select(.status == "ok") | .commit | strings | select(test("\\A[0-9a-f]{40}\\z"))' \
-    <<< "${body%$'\n'*}"
+  conversion_health_json '' |
+    /usr/bin/jq -ers 'select(length == 1) | .[0] | select(.status == "ok") |
+      .commit | strings | select(test("\\A[0-9a-f]{40}\\z"))' 2>/dev/null
+}
+
+conversion_release_ready() {
+  local sha="$1" image="$2" legacy="$3"
+  [[ "$(conversion_running_image)" == "$image" && "$(conversion_served_sha)" == "$sha" ]] &&
+    conversion_health_json /conversion |
+    /usr/bin/jq -es --arg sha "$sha" --argjson legacy "$legacy" '
+      length == 1 and (.[0] | .status == "ok" and .check == "synthetic_conversion" and
+      .pair == "markdown->markdown" and (.commit == $sha or ($legacy and (has("commit") | not))))
+    ' >/dev/null 2>&1 &&
+    conversion_health_json /database |
+    /usr/bin/jq -es --arg sha "$sha" --argjson legacy "$legacy" '
+      length == 1 and (.[0] | .status == "ok" and
+      (.commit == $sha or ($legacy and (has("commit") | not))))
+    ' >/dev/null 2>&1 &&
+    [[ "$(conversion_served_sha)" == "$sha" && "$(conversion_running_image)" == "$image" ]]
 }
 
 conversion_wait_ready() {
-  local sha="$1" image="$2" try
+  local sha="$1" image="$2" legacy="$3" try
   for ((try=0; try<15; try++)); do
-    if [[ "$(conversion_running_image)" == "$image" && "$(conversion_served_sha)" == "$sha" ]]; then
+    if conversion_release_ready "$sha" "$image" "$legacy"; then
       return 0
     fi
     if ((try < 14)); then sleep 2; fi
@@ -794,12 +832,14 @@ conversion_read_recovery() {
 
 conversion_restore() {
   local dir="$1"
+  conversion_record_state pending "$recovery_sha" "$recovery_image" || return 1
+  rm -f -- "$conversion_state/approval" || return 1
   require_clean_tracked_state "$dir" document-conversion before-rollback
   sync_verified_checkout document-conversion "$recovery_sha" "$dir" || return 1
   [[ "$("$DOCKER" image inspect "$conversion_stem-api:recovery-${recovery_image#sha256:}" --format '{{.Id}}')" == "$recovery_image" ]] ||
     return 1
   "$DOCKER" image tag "$recovery_image" "$conversion_stem-api:latest" || return 1
-  conversion_start "$recovery_sha" && conversion_wait_ready "$recovery_sha" "$recovery_image" || return 1
+  conversion_start "$recovery_sha" && conversion_wait_ready "$recovery_sha" "$recovery_image" true || return 1
   rm -- "$conversion_state/recovery" || return 1
   printf 'CONVERSION_ROLLBACK_VERIFIED sha=%s image=%s\n' "$recovery_sha" "$recovery_image"
 }
@@ -807,10 +847,10 @@ conversion_restore() {
 conversion_dispatch() (
   set +x
   set +a
-  unset conversion_token
-  local conversion_token='' conversion_state conversion_stem conversion_origin
+  unset conversion_token conversion_readiness_key
+  local conversion_token='' conversion_readiness_key='' conversion_state conversion_stem conversion_origin
   local recovery_status recovery_sha recovery_image
-  local action="$1" sha attempt image pending dir
+  local action="$1" sha attempt image pending dir approval rechecked now
   shift
   case "$action" in
     prepare-current|recover-current) conversion_root_operator ;;
@@ -830,7 +870,7 @@ conversion_dispatch() (
   if [[ "$action" == current-status ]]; then
     if ! conversion_enabled; then
       echo 'CONVERSION_CURRENT_V2 disabled'
-    elif image="$(conversion_prepared_image "$sha" "$attempt")"; then
+    elif image="$(conversion_live_approval "$sha" "$attempt")"; then
       echo 'CONVERSION_CURRENT_V2 ready'
     else
       [[ "$?" -eq 1 ]] || die 'cannot read conversion approval'
@@ -845,7 +885,7 @@ conversion_dispatch() (
   if [[ -e "$dir" || -L "$dir" ]]; then conversion_require_checkout_control "$dir"; fi
   if [[ "$action" == recover-current ]]; then
     conversion_read_recovery || die 'no valid conversion recovery record'
-    rm -f -- "$conversion_state/approval"
+    conversion_load_readiness_key
     conversion_restore "$dir" || die 'conversion recovery was not verified'
     return
   fi
@@ -863,14 +903,17 @@ conversion_dispatch() (
     [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid prepared conversion image'
     pending="$(mktemp "$conversion_state/.approval.XXXXXXXX")"
     trap 'rm -f -- "$pending"' EXIT
-    printf '%s %s %s %s\n' "$sha" "$attempt" "$(( $(date +%s) + 900 ))" "$image" >"$pending"
     conversion_assert_main "$sha"
+    now="$(date +%s)" && [[ "$now" =~ ^[0-9]{1,10}$ ]] || die 'cannot determine conversion approval lifetime'
+    printf '%s %s %s %s\n' "$sha" "$attempt" "$((now + 900))" "$image" >"$pending"
     mv -T -- "$pending" "$conversion_state/approval"
     printf 'CONVERSION_PREPARED sha=%s attempt=%s\n' "$sha" "$attempt"
     return
   fi
 
-  image="$(conversion_prepared_image "$sha" "$attempt")" || die 'no current conversion approval'
+  approval="$(conversion_live_approval "$sha" "$attempt")" || die 'no current conversion approval'
+  image="${approval%% *}"
+  conversion_load_readiness_key
   require_clean_tracked_state "$dir" document-conversion before-activation
   [[ "$(head_sha document-conversion)" == "$sha" ]] || die 'prepared conversion checkout changed'
   [[ "$(conversion_image_id)" == "$image" ]] || die 'prepared conversion image changed'
@@ -879,13 +922,24 @@ conversion_dispatch() (
   [[ "$recovery_image" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid serving conversion image'
   "$GIT" -C "$dir" merge-base --is-ancestor "$recovery_sha" "$sha" ||
     die 'serving conversion predecessor is not in the approved lineage'
+  local legacy=false
+  if [[ "$recovery_sha" != "$sha" ]]; then legacy=true; fi
+  conversion_release_ready "$recovery_sha" "$recovery_image" "$legacy" ||
+    die 'serving conversion predecessor failed functional readiness'
   # Pin the serving image before cutover, after confirming the approved image.
   "$DOCKER" image tag "$recovery_image" "$conversion_stem-api:recovery-${recovery_image#sha256:}"
+  pending="$(mktemp "$conversion_state/.recovery.XXXXXXXX")"
+  trap 'rm -f -- "$pending"' EXIT
+  printf 'pending %s %s\n' "$recovery_sha" "$recovery_image" >"$pending"
   conversion_assert_main "$sha"
   unset conversion_token
-  conversion_record_state pending "$recovery_sha" "$recovery_image"
+  [[ "$(conversion_image_id)" == "$image" ]] || die 'prepared conversion image changed'
+  rechecked="$(conversion_live_approval "$sha" "$attempt")" && [[ "$rechecked" == "$approval" ]] ||
+    die 'conversion approval expired or changed before cutover'
   rm -- "$conversion_state/approval"
-  if conversion_start "$sha" && conversion_wait_ready "$sha" "$image"; then
+  mv -T -- "$pending" "$conversion_state/recovery"
+  trap - EXIT
+  if conversion_start "$sha" && conversion_wait_ready "$sha" "$image" false; then
     conversion_record_state verified "$recovery_sha" "$recovery_image"
     printf 'CONVERSION_ACTIVATED sha=%s image=%s\n' "$sha" "$image"
     return

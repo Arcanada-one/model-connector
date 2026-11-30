@@ -1746,7 +1746,8 @@ mkdir -m 0755 "$conversion_fixture/state/fixture-conversion-source/.git"
 touch "$conversion_fixture/state/fixture-conversion-source/docker-compose.arcanada.yml"
 mkdir -m 0700 "$conversion_fixture/env"
 printf '%s\n' https://github.com/Arcanada-one/fixture-conversion-source >"$conversion_fixture/env/document-conversion.source"
-chmod 0600 "$conversion_fixture/env/document-conversion.source"
+printf '%s\n' synthetic-conversion-readiness-key >"$conversion_fixture/env/document-conversion.readiness"
+chmod 0600 "$conversion_fixture/env/document-conversion."{source,readiness}
 conversion_test="$conversion_fixture/broker"
 cat >"$conversion_fixture/git" <<'STUB'
 #!/usr/bin/env bash
@@ -1766,21 +1767,63 @@ observed="$(/usr/bin/git config --file "$GIT_CONFIG_GLOBAL" --get-urlmatch http.
 [[ "$observed" == "Authorization: Basic $expected" ]]
 state="${0%/*}/state"
 [[ ! -e "$state/git-unavailable" ]] || exit 1
+if [[ -f "$state/advance-at-cutover" ]]; then printf '%s' 1901 >"$state/clock"; fi
 printf '%s\trefs/heads/main\n' "$(<"$state/tip")"
 STUB
 chmod 0700 "$conversion_fixture/git"
+cat >"$conversion_fixture/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ! -v conversion_readiness_key && ! -v conversion_token ]]
+[[ "$*" != *synthetic-conversion-readiness-key* ]]
+[[ "$1" == --disable && "$*" == *--noproxy* && "$*" == *--no-location* ]]
+for arg; do
+  if [[ "$arg" == http:* ]]; then url="$arg"; fi
+done
+state="${0%/*}/state"
+served="$(<"$state/served")"
+marker=""
+if [[ "$served" != "$TEST_OLD" && ! -e "$state/missing-candidate-marker" ]]; then
+  marker=",\"commit\":\"$served\""
+fi
+case "$url" in
+  http://127.0.0.1:52001/api/v1/health)
+    [[ "$*" != *--header* ]]
+    printf '{"status":"ok","commit":"%s"}\n200' "$served" ;;
+  http://127.0.0.1:52001/api/v1/health/conversion)
+    [[ "$*" != *--header* ]]
+    if [[ "$served" == "$TEST_MAIN" && -e "$state/bad-release" ]] ||
+       [[ "$served" == "$TEST_OLD" && -e "$state/bad-manual-recovery" ]]; then
+      printf '{"status":"failed"}\n503'
+    else
+      printf '{"status":"ok","check":"synthetic_conversion","pair":"markdown->markdown"%s}\n200' "$marker"
+    fi ;;
+  http://127.0.0.1:52001/api/v1/health/database)
+    [[ "$*" == *'--header @-'* ]]
+    IFS= read -r header
+    [[ "$header" == 'Authorization: Bearer synthetic-conversion-readiness-key' ]]
+    if [[ "$served" == "$TEST_OLD" && -e "$state/recovery-started" && -e "$state/bad-recovery" ]]; then
+      printf '{"status":"failed"}\n503'
+    else
+      printf '{"status":"ok"%s}\n200' "$marker"
+    fi ;;
+  *) exit 99 ;;
+esac
+STUB
+chmod 0700 "$conversion_fixture/curl"
 sed \
   -e '/^main "\$@"$/d' \
   -e "s#^readonly STATE_ROOT=.*#readonly STATE_ROOT='$conversion_fixture/state'#" \
   -e "s#^readonly ENV_ROOT=.*#readonly ENV_ROOT='$conversion_fixture/env'#" \
   -e "s#^readonly GIT=.*#readonly GIT='$conversion_fixture/git'#" \
+  -e "s#^readonly CURL=.*#readonly CURL='$conversion_fixture/curl'#" \
   -e "s/0:755/$(id -u):755/g; s/0:700/$(id -u):700/g; s/0:600/$(id -u):600/g" \
   -e 's/"$EUID" == 0/"$EUID" == '"$(id -u)"'/' \
   -e "s/ == 0 ]] ||/ == $(id -u) ]] ||/" \
   "$subject" >"$conversion_test"
 cat >>"$conversion_test" <<'STUB'
 fake_docker() {
-  bash -c '[[ ! -v conversion_token && ! -v GIT_CONFIG_GLOBAL ]]' || die 'credential escaped Git transport'
+  bash -c '[[ ! -v conversion_token && ! -v conversion_readiness_key && ! -v GIT_CONFIG_GLOBAL ]]' || die 'credential escaped Git transport'
   case "$1 $2" in
     'image tag')
       if [[ "$4" == *:recovery-"${3#sha256:}" ]]; then
@@ -1810,12 +1853,8 @@ never" ]] || die 'unexpected conversion Compose invocation'
   set -- "$BUILD_SHA"
   printf '%s\n' "$1" >>"$STATE_ROOT/starts"
   cat "$STATE_ROOT/latest" >"$STATE_ROOT/running"
-  if [[ "$1" == "$TEST_MAIN" && -e "$STATE_ROOT/bad-release" ]] ||
-     [[ "$1" == "$TEST_OLD" && -e "$STATE_ROOT/bad-recovery" ]]; then
-    printf '%s' "$TEST_WRONG" >"$STATE_ROOT/served"
-  else
-    printf '%s' "$1" >"$STATE_ROOT/served"
-  fi
+  if [[ "$1" == "$TEST_OLD" ]]; then touch "$STATE_ROOT/recovery-started"; fi
+  printf '%s' "$1" >"$STATE_ROOT/served"
 }
 # Production has a fixed binary. The test substitutes it only in this process.
 cmd_sync() {
@@ -1835,7 +1874,7 @@ require_clean_tracked_state() { [[ ! -f "$STATE_ROOT/dirty" ]] || die 'fixture d
 head_sha() { cat "$STATE_ROOT/checkout"; }
 conversion_image_id() { cat "$STATE_ROOT/latest"; }
 conversion_running_image() { cat "$STATE_ROOT/running"; }
-conversion_served_sha() { cat "$STATE_ROOT/served"; }
+date() { cat "$STATE_ROOT/clock"; }
 sleep() { :; }
 main "$@"
 STUB
@@ -1843,14 +1882,13 @@ sed -i 's|^readonly DOCKER=.*|readonly DOCKER=fake_docker|' "$conversion_test"
 
 export TEST_MAIN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export TEST_OLD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-export TEST_WRONG=cccccccccccccccccccccccccccccccccccccccc
 export TEST_IMAGE=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
 old_image=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 export TEST_CONVERSION_STATE="$conversion_fixture/state"
 approval_root="$TEST_CONVERSION_STATE/.document-conversion"
 conversion_call() {
   local caller="$1"; shift
-  SUDO_USER="$caller" SUDO_UID=0 bash "$conversion_test" document-conversion "$@"
+  SUDO_USER="$caller" SUDO_UID=0 conversion_readiness_key=ambient-fixture bash "$conversion_test" document-conversion "$@"
 }
 conversion_refuse() {
   local expected="$1"; shift
@@ -1872,6 +1910,7 @@ seed_predecessor() {
   printf '%s' "$TEST_MAIN" >"$TEST_CONVERSION_STATE/tip"
   printf '%s' "$TEST_OLD" >"$TEST_CONVERSION_STATE/served"
   printf '%s' "$old_image" >"$TEST_CONVERSION_STATE/running"
+  printf '%s' 1000 >"$TEST_CONVERSION_STATE/clock"
 }
 
 [[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V2 disabled' ]]
@@ -1895,6 +1934,9 @@ seed_predecessor
 prepare_conversion 101.1
 [[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V2 ready' ]]
 reject_activation 'no current conversion approval' 101.2
+chmod 0644 "$conversion_fixture/env/document-conversion.readiness"
+reject_activation 'conversion readiness credential missing or unsafe' 101.1
+chmod 0600 "$conversion_fixture/env/document-conversion.readiness"
 [[ ! -e "$TEST_CONVERSION_STATE/starts" ]]
 printf '%s' "$TEST_OLD" >"$TEST_CONVERSION_STATE/tip"
 reject_activation 'conversion request no longer matches live main' 101.1
@@ -1908,17 +1950,37 @@ rm -- "$TEST_CONVERSION_STATE/git-unavailable"
   reject_activation 'another conversion operation holds the lock' 101.1
   conversion_refuse 'another conversion operation holds the lock' root recover-current
 ) 9>"$approval_root/lock"
+printf '%s' 1899 >"$TEST_CONVERSION_STATE/clock"
+approval_before="$(<"$approval_root/approval")"
+touch "$TEST_CONVERSION_STATE/advance-at-cutover"
+reject_activation 'conversion approval expired or changed before cutover' 101.1
+[[ "$(<"$approval_root/approval")" == "$approval_before" ]]
+[[ ! -e "$approval_root/recovery" && ! -e "$TEST_CONVERSION_STATE/starts" ]]
+rm -- "$TEST_CONVERSION_STATE/advance-at-cutover"
+printf '%s' 1899 >"$TEST_CONVERSION_STATE/clock"
 activate_conversion 101.1
 reject_activation 'no current conversion approval' 101.1
 [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_MAIN" ]]
+[[ "$(<"$approval_root/recovery")" == "verified $TEST_OLD $old_image" ]]
+touch "$TEST_CONVERSION_STATE/bad-manual-recovery"
+conversion_refuse 'conversion recovery was not verified' root recover-current
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
+[[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+[[ "$(<"$approval_root/recovery")" == "pending $TEST_OLD $old_image" ]]
+conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.2 \
+  <<<synthetic-conversion-fixture-token
+rm -- "$TEST_CONVERSION_STATE/bad-manual-recovery" "$TEST_CONVERSION_STATE/recovery-started"
 conversion_call root recover-current
 [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
 [[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
 [[ ! -e "$approval_root/recovery" ]]
+rm -- "$TEST_CONVERSION_STATE/recovery-started"
 
 prepare_conversion 101.2
 touch "$TEST_CONVERSION_STATE/bad-release" "$TEST_CONVERSION_STATE/bad-recovery"
 reject_activation 'conversion deployment failed and recovery was not verified' 101.2
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
+[[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
 [[ "$(<"$approval_root/recovery")" == "pending $TEST_OLD $old_image" ]]
 conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.3 \
   <<<synthetic-conversion-fixture-token
@@ -1928,4 +1990,9 @@ conversion_call root recover-current
 [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
 [[ ! -e "$approval_root/recovery" ]]
 [[ -z "$(find "$approval_root" -maxdepth 1 -name '.git.*' -print -quit)" ]]
-echo 'PASS conversion approval, scoped transport, freshness and verified recovery fixtures'
+rm -- "$TEST_CONVERSION_STATE/bad-release"
+prepare_conversion 101.3
+touch "$TEST_CONVERSION_STATE/missing-candidate-marker"
+reject_activation 'conversion deployment failed; predecessor restored and verified' 101.3
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" && ! -e "$approval_root/recovery" ]]
+echo 'PASS conversion expiry boundary, scoped transport and functional recovery interlock fixtures'
