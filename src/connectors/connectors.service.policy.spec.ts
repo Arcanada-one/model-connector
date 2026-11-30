@@ -258,7 +258,7 @@ describe('ConnectorsService per-key policy choke point (CONN-1665)', () => {
     expect(response.status).toBe('success');
     expect(claude.calls).toBe(1);
     expect(runCommand).toHaveBeenCalledTimes(1);
-    expect(runCommand).toHaveBeenCalledWith('claude', ['auth', 'status']);
+    expect(runCommand).toHaveBeenCalledWith('claude', ['auth', 'status'], {});
   });
 
   it('cold process refuses a failed CLI auth probe before dispatch', async () => {

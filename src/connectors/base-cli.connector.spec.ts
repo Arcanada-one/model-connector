@@ -3,7 +3,22 @@ import { BaseCliConnector, ParsedCliOutput, SpawnResult } from './base-cli.conne
 import { ConnectorCapabilities, ConnectorRequest } from './interfaces/connector.interface';
 
 class TestConnector extends BaseCliConnector {
-  name = 'test';
+  constructor(readonly name = 'test') {
+    super();
+  }
+
+  readChildEnv(names: string[], overrides: Record<string, string>) {
+    return this.spawnProcess(
+      process.execPath,
+      [
+        '-e',
+        'console.log(JSON.stringify(Object.fromEntries(process.argv.slice(1).map(name => [name, process.env[name]]))))',
+        ...names,
+      ],
+      5_000,
+      overrides,
+    );
+  }
 
   protected getBinaryPath() {
     return '/usr/bin/echo';
@@ -60,6 +75,62 @@ class TestConnector extends BaseCliConnector {
 
 describe('BaseCliConnector', () => {
   const connector = new TestConnector();
+
+  it.each([
+    ['claude-code', 'ANTHROPIC_API_KEY'],
+    ['cursor', 'CURSOR_API_KEY'],
+    ['codex', 'CODEX_HOME'],
+    ['gemini', 'GEMINI_CLI_HOME'],
+  ] as const)(
+    'limits the actual %s child environment to its runtime and provider inputs',
+    async (provider, ownKey) => {
+      const runtime = {
+        PATH: '/fixture/bin',
+        HOME: '/fixture/home',
+        HTTPS_PROXY: 'http://proxy.example.test',
+        NODE_EXTRA_CA_CERTS: '/fixture/ca.pem',
+      };
+      const providerEnv = {
+        ANTHROPIC_API_KEY: 'fixture-claude',
+        CURSOR_API_KEY: 'fixture-cursor',
+        CODEX_HOME: '/fixture/codex',
+        GEMINI_CLI_HOME: '/fixture/gemini',
+      };
+      const cursorProfile = {
+        CURSOR_CONFIG_DIR: '/fixture/cursor',
+        DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture/session-bus',
+        GNOME_KEYRING_CONTROL: '/fixture/keyring',
+      };
+      const serverOnly = {
+        STATS_READ_TOKEN: 'fixture-stats',
+        DATABASE_URL: 'fixture-db',
+        CODEX_VAULT_SECRET_ID: 'fixture-broker',
+        UNRECOGNIZED_SERVER_SETTING: 'fixture-unknown',
+      };
+      const entries = Object.entries({
+        ...runtime,
+        ...providerEnv,
+        ...cursorProfile,
+        ...serverOnly,
+      });
+      for (const [name, value] of entries) vi.stubEnv(name, value);
+
+      try {
+        const result = await new TestConnector(provider).readChildEnv(
+          entries.map(([name]) => name),
+          { ANTHROPIC_API_KEY: 'fixture-override', STATS_READ_TOKEN: 'fixture-denied-override' },
+        );
+        expect(result.exitCode).toBe(0);
+        expect(JSON.parse(result.stdout)).toEqual({
+          ...runtime,
+          [ownKey]: provider === 'claude-code' ? 'fixture-override' : providerEnv[ownKey],
+          ...(provider === 'cursor' && cursorProfile),
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it('should classify rate limit errors', () => {
     expect(connector.testClassifyError('rate limit exceeded', 1)).toBe('rate_limited');

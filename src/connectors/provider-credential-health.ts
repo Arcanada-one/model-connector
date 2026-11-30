@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { buildProviderCliEnv } from './provider-cli-env';
 
 const execFile = promisify(execFileCallback);
 const PROBE_TIMEOUT_MS = 5_000;
@@ -79,20 +80,24 @@ type HttpManifestConnector = 'openrouter' | 'deepseek' | 'groq' | 'gemini-api';
 export interface CredentialHealthDeps {
   env: NodeJS.ProcessEnv;
   fetchImpl: typeof fetch;
-  runCommand: (binary: string, args: string[]) => Promise<{ code: number; stdout: string }>;
+  runCommand: (
+    binary: string,
+    args: string[],
+    env: NodeJS.ProcessEnv,
+  ) => Promise<{ code: number; stdout: string }>;
   now: () => Date;
 }
 
 const runtimeDeps: CredentialHealthDeps = {
   env: process.env,
   fetchImpl: fetch,
-  async runCommand(binary, args) {
+  async runCommand(binary, args, env) {
     try {
       const result = await execFile(binary, args, {
         timeout: PROBE_TIMEOUT_MS,
         maxBuffer: 16 * 1024,
         windowsHide: true,
-        env: process.env,
+        env,
       });
       return { code: 0, stdout: result.stdout };
     } catch (error) {
@@ -394,7 +399,11 @@ export class ProviderCredentialHealthService implements ProviderCredentialHealth
         ? this.deps.env.CLAUDE_BINARY_PATH || 'claude'
         : this.deps.env.CURSOR_BINARY_PATH || 'cursor-agent';
     const args = connector === 'cursor' ? ['status'] : ['auth', 'status'];
-    const command = await this.deps.runCommand(binary, args);
+    const command = await this.deps.runCommand(
+      binary,
+      args,
+      buildProviderCliEnv(connector, this.deps.env),
+    );
     const kind = connector === 'claude-code' ? 'claude' : 'cursor';
     return commandState(command.code, command.stdout, kind);
   }

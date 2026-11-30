@@ -18,6 +18,7 @@ import { getConfig } from '../config/env.schema';
 import { CircuitOpenError } from '../core/resilience/circuit-breaker';
 import { CircuitBreakerManager } from '../core/resilience/circuit-breaker-manager';
 import { normalizeReasoningSubset } from './normalize-reasoning-usage';
+import { buildProviderCliEnv } from './provider-cli-env';
 
 export class QueueTimeoutError extends Error {
   constructor(public readonly timeoutMs: number) {
@@ -461,7 +462,7 @@ export abstract class BaseCliConnector implements IConnector {
       // spawn's option leaves behind a plain `close` that is indistinguishable
       // from a crash — see {@link ProcessTimeoutError}.
       const proc = spawn(binary, args, {
-        env: { ...process.env, ...env },
+        env: buildProviderCliEnv(this.name, process.env, env),
         stdio: ['ignore', 'pipe', 'pipe'],
         ...(cwd && { cwd }),
       });
