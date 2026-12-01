@@ -14,11 +14,11 @@ const STATIC_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro'];
 
 /**
  * List prices, Paid Tier, Standard (not Batch), USD per 1M tokens.
- * Source: https://ai.google.dev/gemini-api/docs/pricing (301 -> https://aistudio.google.com/docs/pricing),
- * retrieved 2026-11-04. Gemini 2.5 Flash: input "$0.30 (text / image / video)" and "$1.00 (audio)";
- * "Output price (including thinking tokens)" "$2.50". The text/image/video input rate is used (this connector
- * sends text). The page announces that from 2026-12-01 requests to gemini-2.5-flash are routed to a newer
- * model and billed at that model's price: re-check this entry then.
+ * Retrieved 2026-12-01. Google routes requests for gemini-2.5-flash to Gemini 3.5 Flash-Lite starting
+ * 2026-12-01 and bills them at its rates.
+ * Alias routing: https://aistudio.google.com/docs/pricing#gemini-2.5-flash
+ * Effective rates: https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite
+ * Standard input is $0.30 and output is $2.50, including thinking tokens.
  *
  * gemini-2.5-pro is ABSENT on purpose: its price depends on prompt size (<=200k vs >200k tokens) and the
  * catalogue row has one rate per direction, so any single number would mis-bill one side of the threshold.

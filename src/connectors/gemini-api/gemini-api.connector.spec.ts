@@ -63,7 +63,7 @@ describe('GeminiApiConnector', () => {
       expect(
         connector['extractModels'](fixture('gemini-api-models.synthetic.json') as never),
       ).toEqual([
-        // gemini-2.5-flash carries its official list price (2026-11-04); the live listing must not drop it.
+        // Discovery preserves the price for requests routed to Gemini 3.5 Flash-Lite.
         { id: 'gemini-2.5-flash', pricing: { inputPerMTok: 0.3, outputPerMTok: 2.5, unit: 'USD/1M tokens' } },
         { id: 'gemini-2.5-pro' },
       ]);
