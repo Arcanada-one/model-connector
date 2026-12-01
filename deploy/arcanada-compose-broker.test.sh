@@ -11,6 +11,7 @@ env_root="${fixture_dir}/env"
 bin_root="${fixture_dir}/bin"
 broker="${fixture_dir}/broker"
 mkdir -p "${state_root}/muneral/apps/api/scripts" "${env_root}" "${bin_root}"
+chmod 0755 "$state_root"
 cp "$subject" "$broker"
 
 # A2-260 — a REAL HEAD, not an empty `.git` directory. muneral is now in the
@@ -44,6 +45,8 @@ sed -i \
   -e "s#^readonly ENV_ROOT=.*#readonly ENV_ROOT='${env_root}'#" \
   -e "s#^readonly NODE=.*#readonly NODE='${fake_node}'#" \
   -e "s#== 'root'#== '${owner}'#g" \
+  -e 's/"$EUID" == 0/"$EUID" == '"$(id -u)"'/' \
+  -e "s/0:755/$(id -u):755/g; s/0:700/$(id -u):700/g; s/0:600/$(id -u):600/g" \
   `# install(1) can only set an owner as root, and the CI runner is not root.` \
   `# The harness already rewrites the root-ownership CHECK above for the same` \
   `# reason; this rewrites the ownership it ASSIGNS, so the placement cases can` \
@@ -694,51 +697,6 @@ expect_message contract_place_api_has_no_root_script \
 expect_fail contract_place_api_has_no_registry_login contract-place-api registry-login Arcanada
 expect_message contract_place_api_has_no_registry_login \
   'may not establish a registry credential: contract-place-api'
-
-# doc-md-html (Conversion Arcana): fixed checkout, pinned compose project, a root-owned env file
-# installed beside the root-level compose file, and the broker-derived build SHA. No deploy script,
-# no registry credential.
-dmh_checkout="${state_root}/doc-md-html"
-mkdir -p "$dmh_checkout"
-git -C "$dmh_checkout" init -q
-git -C "$dmh_checkout" -c user.email=t@example.invalid -c user.name=t \
-  commit -q --allow-empty -m 'fixture doc-md-html head'
-dmh_head="$(git -C "$dmh_checkout" rev-parse HEAD)"
-printf '%s\n' 'services: {api: {}}' >"${dmh_checkout}/docker-compose.arcanada.yml"
-printf '%s\n' 'API_KEYS=fixture:0000000000000000000000000000000000000000000000000000000000000000' \
-  >"${env_root}/doc-md-html.env"
-: >"$fake_docker_log"
-expect_pass doc_md_html_up_uses_fixed_project doc-md-html up
-grep -Fq "compose -p doc-md-html -f ${dmh_checkout}/docker-compose.arcanada.yml up -d" \
-  "$fake_docker_log" || { echo 'FAIL: doc-md-html compose project or path drifted' >&2; exit 1; }
-grep -Fxq "BUILD_SHA=${dmh_head}" "$fake_docker_log" || {
-  echo 'FAIL: doc-md-html build SHA did not come from broker checkout HEAD' >&2
-  exit 1
-}
-check_env_placement doc_md_html_env_installed_at_checkout_root doc-md-html \
-  "${dmh_checkout}/.env" "${dmh_checkout}/docker/.env"
-grep -Fq 'API_KEYS=fixture:' "${dmh_checkout}/.env"
-expect_pass doc_md_html_freshness_inspects_the_pinned_container doc-md-html freshness
-grep -Fq 'inspect doc-md-html-api --format {{.Created}}' "$fake_docker_log" || {
-  echo 'FAIL: doc-md-html freshness inspected an unexpected container' >&2
-  cat "$fake_docker_log" >&2
-  exit 1
-}
-expect_message doc_md_html_freshness_inspects_the_pinned_container \
-  'BROKER_FRESHNESS_PASS service=doc-md-html'
-# verify, rollback and smoke have no recipe for this service and must say so.
-expect_fail doc_md_html_verify_refuses doc-md-html verify
-expect_message doc_md_html_verify_refuses 'service has no verify script: doc-md-html'
-expect_fail doc_md_html_rollback_refuses doc-md-html rollback
-expect_message doc_md_html_rollback_refuses 'service has no rollback recipe: doc-md-html'
-expect_fail doc_md_html_smoke_refuses doc-md-html smoke
-expect_message doc_md_html_smoke_refuses 'service has no smoke check: doc-md-html'
-expect_fail doc_md_html_has_no_root_script doc-md-html run-deploy
-expect_message doc_md_html_has_no_root_script \
-  'service has no deploy script: doc-md-html'
-expect_fail doc_md_html_has_no_registry_login doc-md-html registry-login Arcanada
-expect_message doc_md_html_has_no_registry_login \
-  'may not establish a registry credential: doc-md-html'
 
 # kc-corpus-scrutator (KB-CONS-02): fixed project and compose path, root-owned env installed beside the
 # compose file, broker-derived BUILD_SHA, a rendered-config contract before build/up, and a closed action set.
@@ -1779,3 +1737,399 @@ tb_fail talo_smoke_has_no_row 'service has no smoke check: talomnia-backend' '' 
 tb_fail talo_env_get_has_no_row 'service exposes no environment keys: talomnia-backend' '' talomnia-backend env-get SECRET
 tb_fail talo_aggregate_readback_refused 'service has no aggregate readback: talomnia-backend' '' talomnia-backend aggregate-readback
 tb_fail talo_unknown_action_refused 'unknown action: not-an-action' '' talomnia-backend not-an-action
+
+# Exercise the exact conversion dispatch against isolated process and service state.
+conversion_fixture="$fixture_dir/conversion"
+mkdir -m 0700 "$conversion_fixture"
+mkdir -m 0755 "$conversion_fixture/state" "$conversion_fixture/state/fixture-conversion-source"
+mkdir -m 0755 "$conversion_fixture/state/fixture-conversion-source/.git"
+touch "$conversion_fixture/state/fixture-conversion-source/docker-compose.arcanada.yml"
+mkdir -m 0700 "$conversion_fixture/env"
+printf '%s\n' https://github.com/Arcanada-one/fixture-conversion-source >"$conversion_fixture/env/document-conversion.source"
+printf '%s\n' synthetic-conversion-readiness-key >"$conversion_fixture/env/document-conversion.readiness"
+chmod 0600 "$conversion_fixture/env/document-conversion."{source,readiness}
+conversion_test="$conversion_fixture/broker"
+cat >"$conversion_fixture/git" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  -C) [[ ! -v conversion_token && ! -v GIT_CONFIG_GLOBAL && "$3" == merge-base ]]; exit ;;
+esac
+[[ ! -v conversion_token && ! -v GIT_CONFIG_VALUE_0 && ! -v GIT_CONFIG_PARAMETERS ]]
+[[ "$GIT_CONFIG_GLOBAL" =~ ^/proc/self/fd/[0-9]+$ ]]
+[[ "$(stat -Lc %a "$GIT_CONFIG_GLOBAL")" == 600 ]]
+[[ "$(readlink "$GIT_CONFIG_GLOBAL")" == *' (deleted)' ]]
+[[ "$*" != *synthetic-conversion-fixture-token* && "$*" == *http.followRedirects=false* ]]
+last="${*: -2:1}"
+[[ "$last" == https://github.com/Arcanada-one/fixture-conversion-source ]]
+expected="$(printf 'x-access-token:%s' synthetic-conversion-fixture-token | base64 -w0)"
+observed="$(/usr/bin/git config --file "$GIT_CONFIG_GLOBAL" --get-urlmatch http.extraHeader "$last")"
+[[ "$observed" == "Authorization: Basic $expected" ]]
+state="${0%/*}/state"
+[[ ! -e "$state/git-unavailable" ]] || exit 1
+if [[ -f "$state/advance-at-cutover" ]]; then printf '%s' 1901 >"$state/clock"; fi
+printf '%s\trefs/heads/main\n' "$(<"$state/tip")"
+STUB
+chmod 0700 "$conversion_fixture/git"
+cat >"$conversion_fixture/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ! -v conversion_readiness_key && ! -v conversion_token ]]
+[[ "$*" != *synthetic-conversion-readiness-key* ]]
+[[ "$1" == --disable && "$*" == *--noproxy* && "$*" == *--no-location* ]]
+for arg; do
+  if [[ "$arg" == http:* ]]; then url="$arg"; fi
+done
+state="${0%/*}/state"
+served="$(<"$state/served")"
+if [[ "$url" == */health && -f "$state/health-response" ]]; then
+  cat "$state/health-response"
+  exit 0
+fi
+marker=""
+if [[ "$served" == "$TEST_OLD" && -e "$state/marked-predecessor" &&
+      ! (-e "$state/recovery-started" && -e "$state/drop-recovery-markers") ]] ||
+   [[ "$served" != "$TEST_OLD" && ! -e "$state/missing-candidate-marker" ]]; then
+  marker=",\"commit\":\"$served\""
+fi
+database_marker="$marker"
+if [[ "$served" == "$TEST_OLD" && -e "$state/mixed-predecessor-markers" ]]; then
+  database_marker=""
+fi
+case "$url" in
+  http://127.0.0.1:52001/api/v1/health)
+    [[ "$*" != *--header* ]]
+    printf '{"status":"ok","commit":"%s"}\n200' "$served" ;;
+  http://127.0.0.1:52001/api/v1/health/conversion)
+    [[ "$*" != *--header* ]]
+    if [[ "$served" == "$TEST_MAIN" && -e "$state/bad-release" ]] ||
+       [[ "$served" == "$TEST_OLD" && -e "$state/bad-manual-recovery" ]]; then
+      printf '{"status":"failed"}\n503'
+    else
+      printf '{"status":"ok","check":"synthetic_conversion","pair":"markdown->markdown"%s}\n200' "$marker"
+    fi ;;
+  http://127.0.0.1:52001/api/v1/health/database)
+    [[ "$*" == *'--header @-'* ]]
+    IFS= read -r header
+    [[ "$header" == 'Authorization: Bearer synthetic-conversion-readiness-key' ]]
+    if [[ "$served" == "$TEST_OLD" && -e "$state/recovery-started" && -e "$state/bad-recovery" ]]; then
+      printf '{"status":"failed"}\n503'
+    else
+      printf '{"status":"ok"%s}\n200' "$database_marker"
+    fi ;;
+  *) exit 99 ;;
+esac
+STUB
+chmod 0700 "$conversion_fixture/curl"
+sed \
+  -e '/^main "\$@"$/d' \
+  -e "s#^readonly STATE_ROOT=.*#readonly STATE_ROOT='$conversion_fixture/state'#" \
+  -e "s#^readonly ENV_ROOT=.*#readonly ENV_ROOT='$conversion_fixture/env'#" \
+  -e "s#^readonly GIT=.*#readonly GIT='$conversion_fixture/git'#" \
+  -e "s#^readonly CURL=.*#readonly CURL='$conversion_fixture/curl'#" \
+  -e "s/0:755/$(id -u):755/g; s/0:700/$(id -u):700/g; s/0:600/$(id -u):600/g" \
+  -e 's/"$EUID" == 0/"$EUID" == '"$(id -u)"'/' \
+  -e "s/ == 0 ]] ||/ == $(id -u) ]] ||/" \
+  "$subject" >"$conversion_test"
+cat >>"$conversion_test" <<'STUB'
+fake_docker() {
+  bash -c '[[ ! -v conversion_token && ! -v conversion_readiness_key && ! -v GIT_CONFIG_GLOBAL ]]' || die 'credential escaped Git transport'
+  case "$1 $2" in
+    'image tag')
+      if [[ "$4" == *:recovery-"${3#sha256:}" ]]; then
+        printf '%s' "$3" >"$STATE_ROOT/retained"
+      else
+        printf '%s' "$3" >"$STATE_ROOT/latest"
+      fi ;;
+    'image inspect')
+      [[ "$3" == "fixture-conversion-source-api:recovery-$(sed 's/^sha256://' "$STATE_ROOT/retained")" ]]
+      cat "$STATE_ROOT/retained" ;;
+    'compose -p') conversion_fixture_start "$@" ;;
+    *) die 'bad Docker fixture arguments' ;;
+  esac
+}
+conversion_fixture_start() {
+  [[ "$*" == "compose
+-p
+fixture-conversion-source
+-f
+$STATE_ROOT/fixture-conversion-source/docker-compose.arcanada.yml
+up
+-d
+--force-recreate
+--no-build
+--pull
+never" ]] || die 'unexpected conversion Compose invocation'
+  set -- "$BUILD_SHA"
+  printf '%s\n' "$1" >>"$STATE_ROOT/starts"
+  cat "$STATE_ROOT/latest" >"$STATE_ROOT/running"
+  if [[ "$1" == "$TEST_OLD" ]]; then touch "$STATE_ROOT/recovery-started"; fi
+  printf '%s' "$1" >"$STATE_ROOT/served"
+}
+# Production has a fixed binary. The test substitutes it only in this process.
+cmd_sync() {
+  [[ "$1" == document-conversion && "$3" == current ]] || die 'unexpected sync'
+  [[ "$(env_path "$1")" == "$ENV_ROOT/fixture-conversion-source.env" ]] || die 'unexpected conversion env path'
+  printf '%s' "$2" >"$STATE_ROOT/checkout"
+}
+cmd_build() {
+  [[ ! -v GIT_CONFIG_GLOBAL ]]
+  printf '%s' "$TEST_IMAGE" >"$STATE_ROOT/latest"
+  if [[ -e "$STATE_ROOT/advance-while-building" ]]; then
+    printf '%s' "$TEST_OLD" >"$STATE_ROOT/tip"
+  fi
+}
+sync_verified_checkout() { printf '%s' "$2" >"$STATE_ROOT/checkout"; }
+require_clean_tracked_state() { [[ ! -f "$STATE_ROOT/dirty" ]] || die 'fixture drift'; }
+head_sha() { cat "$STATE_ROOT/checkout"; }
+conversion_image_id() { cat "$STATE_ROOT/latest"; }
+conversion_running_image() { cat "$STATE_ROOT/running"; }
+date() { cat "$STATE_ROOT/clock"; }
+sleep() { :; }
+if [[ "${1:-}" == fixture-health-response ]]; then
+  conversion_health_json ''
+  exit
+fi
+main "$@"
+STUB
+sed -i 's|^readonly DOCKER=.*|readonly DOCKER=fake_docker|' "$conversion_test"
+
+export TEST_MAIN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export TEST_OLD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+export TEST_IMAGE=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+old_image=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+export TEST_CONVERSION_STATE="$conversion_fixture/state"
+approval_root="$TEST_CONVERSION_STATE/.document-conversion"
+conversion_call() {
+  local caller="$1"; shift
+  SUDO_USER="$caller" SUDO_UID=0 conversion_readiness_key=ambient-fixture bash "$conversion_test" document-conversion "$@"
+}
+conversion_refuse() {
+  local expected="$1"; shift
+  if conversion_call "$@" >"$conversion_fixture/refusal" 2>&1; then
+    echo "FAIL conversion operation unexpectedly accepted"; exit 1
+  fi
+  grep -Fqx "arcanada-compose-broker: $expected" "$conversion_fixture/refusal"
+}
+prepare_conversion() {
+  conversion_call root prepare-current "$TEST_MAIN" "$1" <<<synthetic-conversion-fixture-token
+}
+runner_transaction() {
+  conversion_call ci-runner-conversion "$1" "$TEST_MAIN" "$2" <<<synthetic-conversion-fixture-token
+}
+activate_conversion() {
+  runner_transaction begin-current "$1"
+}
+reject_activation() {
+  conversion_refuse "$1" ci-runner-conversion begin-current "$TEST_MAIN" "$2" <<<synthetic-conversion-fixture-token
+}
+expect_conversion_record() {
+  local digest
+  digest="$(printf %s synthetic-conversion-fixture-token | sha256sum)"
+  [[ "$(<"$approval_root/recovery")" == "$1 $TEST_OLD $old_image $2 $TEST_MAIN $TEST_IMAGE $3 ${digest%% *}" ]]
+}
+seed_predecessor() {
+  printf '%s' "$TEST_MAIN" >"$TEST_CONVERSION_STATE/tip"
+  printf '%s' "$TEST_OLD" >"$TEST_CONVERSION_STATE/served"
+  printf '%s' "$old_image" >"$TEST_CONVERSION_STATE/running"
+  printf '%s' 1000 >"$TEST_CONVERSION_STATE/clock"
+}
+
+[[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V3 disabled' ]]
+conversion_refuse 'conversion deployment disabled' root prepare-current "$TEST_MAIN" 101.1
+conversion_refuse 'dedicated conversion runner required' ci-runner-deploy begin-current "$TEST_MAIN" 101.1
+conversion_refuse 'dedicated conversion runner required' ci-runner-deploy rollback-current "$TEST_MAIN" 101.1
+conversion_refuse 'unsupported conversion operation' ci-runner-conversion activate-current "$TEST_MAIN" 101.1
+conversion_refuse 'direct Root operation required' ci-runner-conversion prepare-current "$TEST_MAIN" 101.1
+conversion_refuse 'direct Root operation required' ci-runner-conversion recover-current
+if SUDO_USER=ci-runner-conversion bash "$conversion_test" model-connector ps >"$conversion_fixture/other" 2>&1; then
+  echo 'FAIL conversion runner reached another service'; exit 1
+fi
+grep -Fq 'conversion runner is service-scoped' "$conversion_fixture/other"
+printf '1\n' >"$approval_root/enabled"
+chmod 0600 "$approval_root/enabled"
+seed_predecessor
+touch "$TEST_CONVERSION_STATE/advance-while-building"
+conversion_refuse 'conversion request no longer matches live main' root prepare-current "$TEST_MAIN" 101.1 \
+  <<<synthetic-conversion-fixture-token
+[[ ! -e "$approval_root/approval" ]]
+rm -- "$TEST_CONVERSION_STATE/advance-while-building"
+seed_predecessor
+prepare_conversion 101.1
+[[ "$(conversion_call ci-runner-conversion current-status "$TEST_MAIN" 101.1)" == 'CONVERSION_CURRENT_V3 ready' ]]
+reject_activation 'no current conversion approval' 101.2
+chmod 0644 "$conversion_fixture/env/document-conversion.readiness"
+reject_activation 'conversion readiness credential missing or unsafe' 101.1
+chmod 0600 "$conversion_fixture/env/document-conversion.readiness"
+[[ ! -e "$TEST_CONVERSION_STATE/starts" ]]
+printf '%s' "$TEST_OLD" >"$TEST_CONVERSION_STATE/tip"
+reject_activation 'conversion request no longer matches live main' 101.1
+seed_predecessor
+touch "$TEST_CONVERSION_STATE/git-unavailable"
+reject_activation 'could not verify live conversion main' 101.1
+rm -- "$TEST_CONVERSION_STATE/git-unavailable"
+[[ ! -e "$TEST_CONVERSION_STATE/starts" ]]
+(
+  flock -n 9
+  reject_activation 'another conversion operation holds the lock' 101.1
+  conversion_refuse 'another conversion operation holds the lock' root recover-current
+) 9>"$approval_root/lock"
+printf '%s' 1899 >"$TEST_CONVERSION_STATE/clock"
+approval_before="$(<"$approval_root/approval")"
+touch "$TEST_CONVERSION_STATE/advance-at-cutover"
+reject_activation 'conversion approval expired or changed before cutover' 101.1
+[[ "$(<"$approval_root/approval")" == "$approval_before" ]]
+[[ ! -e "$approval_root/recovery" && ! -e "$TEST_CONVERSION_STATE/starts" ]]
+rm -- "$TEST_CONVERSION_STATE/advance-at-cutover"
+printf '%s' 1899 >"$TEST_CONVERSION_STATE/clock"
+activate_conversion 101.1
+reject_activation 'unresolved conversion recovery' 101.1
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_MAIN" ]]
+expect_conversion_record awaiting-readback unmarked 101.1
+runner_transaction confirm-current 101.1
+expect_conversion_record verified unmarked 101.1
+reject_activation 'no current conversion approval' 101.1
+conversion_refuse 'no unresolved conversion transaction for this attempt' ci-runner-conversion rollback-current "$TEST_MAIN" 101.1 \
+  <<<synthetic-conversion-fixture-token
+touch "$TEST_CONVERSION_STATE/bad-manual-recovery"
+conversion_refuse 'conversion recovery was not verified' root recover-current
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
+[[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+expect_conversion_record pending unmarked 101.1
+conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.2 \
+  <<<synthetic-conversion-fixture-token
+rm -- "$TEST_CONVERSION_STATE/bad-manual-recovery" "$TEST_CONVERSION_STATE/recovery-started"
+conversion_call root recover-current
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
+[[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+[[ ! -e "$approval_root/recovery" ]]
+rm -- "$TEST_CONVERSION_STATE/recovery-started"
+
+prepare_conversion 101.2
+touch "$TEST_CONVERSION_STATE/bad-release" "$TEST_CONVERSION_STATE/bad-recovery"
+reject_activation 'conversion deployment failed and recovery was not verified' 101.2
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
+[[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+expect_conversion_record pending unmarked 101.2
+conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.3 \
+  <<<synthetic-conversion-fixture-token
+rm -- "$TEST_CONVERSION_STATE/bad-recovery"
+conversion_call root recover-current
+[[ "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" ]]
+[[ ! -e "$approval_root/recovery" ]]
+[[ -z "$(find "$approval_root" -maxdepth 1 -name '.git.*' -print -quit)" ]]
+rm -- "$TEST_CONVERSION_STATE/bad-release"
+prepare_conversion 101.3
+touch "$TEST_CONVERSION_STATE/missing-candidate-marker"
+reject_activation 'conversion deployment failed; predecessor restored and verified' 101.3
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" && ! -e "$approval_root/recovery" ]]
+rm -- "$TEST_CONVERSION_STATE/missing-candidate-marker" "$TEST_CONVERSION_STATE/recovery-started"
+
+prepare_conversion 101.4
+touch "$TEST_CONVERSION_STATE/marked-predecessor" "$TEST_CONVERSION_STATE/mixed-predecessor-markers"
+starts_before="$(<"$TEST_CONVERSION_STATE/starts")"
+reject_activation 'serving conversion predecessor failed functional readiness' 101.4
+[[ "$(<"$TEST_CONVERSION_STATE/starts")" == "$starts_before" && ! -e "$approval_root/recovery" ]]
+rm -- "$TEST_CONVERSION_STATE/mixed-predecessor-markers"
+activate_conversion 101.4
+expect_conversion_record awaiting-readback marked 101.4
+touch "$TEST_CONVERSION_STATE/bad-release"
+conversion_refuse 'conversion candidate readiness was not verified' ci-runner-conversion confirm-current "$TEST_MAIN" 101.4 \
+  <<<synthetic-conversion-fixture-token
+expect_conversion_record awaiting-readback marked 101.4
+rm -- "$TEST_CONVERSION_STATE/bad-release"
+conversion_refuse 'no unresolved conversion transaction for this attempt' ci-runner-conversion rollback-current "$TEST_MAIN" 101.5 \
+  <<<synthetic-conversion-fixture-token
+conversion_refuse 'conversion transaction credential mismatch' ci-runner-conversion rollback-current "$TEST_MAIN" 101.4 \
+  <<<synthetic-different-fixture-token
+(
+  flock -n 9
+  conversion_refuse 'another conversion operation holds the lock' ci-runner-conversion rollback-current "$TEST_MAIN" 101.4
+) 9>"$approval_root/lock"
+
+# A separate caller readback fails after the broker reported a successful start.
+# It must request rollback, while the call itself remains a failed deployment.
+qualifying_caller() {
+  local attempt="$1"
+  activate_conversion "$attempt" || return "$?"
+  if [[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_MAIN" &&
+        ! -e "$TEST_CONVERSION_STATE/caller-readback-unready" ]]; then
+    runner_transaction confirm-current "$attempt" || return "$?"
+  else
+    runner_transaction rollback-current "$attempt" || return "$?"
+    return 7
+  fi
+}
+
+# Make the caller's independent readback failure exercise the opened transaction.
+touch "$TEST_CONVERSION_STATE/drop-recovery-markers"
+conversion_refuse 'conversion recovery was not verified' ci-runner-conversion rollback-current "$TEST_MAIN" 101.4 \
+  <<<synthetic-conversion-fixture-token
+expect_conversion_record pending marked 101.4
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" && "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+conversion_refuse 'unresolved conversion recovery' root prepare-current "$TEST_MAIN" 101.5 \
+  <<<synthetic-conversion-fixture-token
+rm -- "$TEST_CONVERSION_STATE/drop-recovery-markers"
+touch "$TEST_CONVERSION_STATE/mixed-predecessor-markers"
+conversion_refuse 'conversion recovery was not verified' root recover-current
+expect_conversion_record pending marked 101.4
+rm -- "$TEST_CONVERSION_STATE/mixed-predecessor-markers"
+runner_transaction rollback-current 101.4
+[[ ! -e "$approval_root/recovery" ]]
+
+prepare_conversion 101.5
+touch "$TEST_CONVERSION_STATE/caller-readback-unready"
+caller_status=0
+qualifying_caller 101.5 || caller_status=$?
+[[ "$caller_status" == 7 && "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" &&
+   "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" && ! -e "$approval_root/recovery" ]]
+echo 'PASS conversion expiry, persisted marker agreement and caller-requested locked rollback fixtures'
+
+health_response="$TEST_CONVERSION_STATE/health-response"
+expect_conversion_health_refusal() {
+  local name="$1"
+  if bash "$conversion_test" fixture-health-response >"$conversion_fixture/health-output" ||
+     [[ -s "$conversion_fixture/health-output" ]]; then
+    echo "FAIL conversion health parser accepted $name" >&2
+    exit 1
+  fi
+  echo "PASS conversion health parser rejected $name"
+}
+
+printf '{"sample":{"value":true}}\n200' >"$health_response"
+[[ "$(bash "$conversion_test" fixture-health-response)" == '{"sample":{"value":true}}' ]]
+printf '{"sample":true,"sample":true}\n200' >"$health_response"
+expect_conversion_health_refusal 'identical duplicate members'
+printf '{"sample":{"value":true,"\\u0076alue":false}}\n200' >"$health_response"
+expect_conversion_health_refusal 'conflicting nested duplicate members with equivalent key spellings'
+printf '[{"sample":true}]\n200' >"$health_response"
+expect_conversion_health_refusal 'a non-object response'
+printf '{"sample":true} trailing\n200' >"$health_response"
+expect_conversion_health_refusal 'trailing garbage'
+printf '{"sample":true}\0\n200' >"$health_response"
+expect_conversion_health_refusal 'a raw NUL byte'
+printf '{"sample":NaN}\n200' >"$health_response"
+expect_conversion_health_refusal 'a non-JSON constant'
+rm -- "$health_response"
+
+prepare_conversion 101.6
+activate_conversion 101.6
+printf '{"sample":true,"sample":false}\n200' >"$health_response"
+conversion_refuse 'conversion candidate readiness was not verified' ci-runner-conversion confirm-current "$TEST_MAIN" 101.6 \
+  <<<synthetic-conversion-fixture-token
+expect_conversion_record awaiting-readback marked 101.6
+conversion_refuse 'conversion recovery was not verified' ci-runner-conversion rollback-current "$TEST_MAIN" 101.6 \
+  <<<synthetic-conversion-fixture-token
+expect_conversion_record pending marked 101.6
+[[ "$(<"$TEST_CONVERSION_STATE/served")" == "$TEST_OLD" && "$(<"$TEST_CONVERSION_STATE/running")" == "$old_image" ]]
+conversion_refuse 'conversion recovery was not verified' root recover-current
+expect_conversion_record pending marked 101.6
+if grep -Fq 'CONVERSION_ROLLBACK_VERIFIED' "$conversion_fixture/refusal"; then
+  echo 'FAIL conversion recovery advertised verification after invalid health' >&2
+  exit 1
+fi
+rm -- "$health_response"
+conversion_call root recover-current
+[[ ! -e "$approval_root/recovery" ]]
+echo 'PASS conversion confirm and recovery retain the record until health evidence verifies'

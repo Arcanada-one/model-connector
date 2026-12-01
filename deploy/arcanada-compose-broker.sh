@@ -66,8 +66,8 @@ readonly KC_INSPECT_TIMEOUT=3
 readonly KC_LOG_TIMEOUT=8
 readonly KC_DIAGNOSTIC_ROOT=/root/kcp17-readiness
 # Content-addressed root helper; no runner-owned import or path override.
-# shellcheck disable=SC2034 # Root installer consumes the sudoers pin from this reviewed broker.
-readonly BILLING_SUDOERS_SHA=a9668698e99a2306887687726b978b71b6a26663e49f58d74086f89f00c95508
+# shellcheck disable=SC2034 # Root installer consumes the broker's sudoers pin.
+readonly BILLING_SUDOERS_SHA=7c4294971e2c45e3e4a802010f730deea1e04c1912bd1911b0643c5e1b5c4d42
 readonly PRIME_TRANSACTION_SHA=cd830c6c69c8d019cd97014f3031fdb40a7f06e16698efb3d643a5472bca2aee
 readonly BILLING_TRANSACTION_SHA=b2e93bfc4b371323a2eb460e1751b77d8aeb80a3fc6675e6bc995fa718dc11c3
 
@@ -136,7 +136,6 @@ declare -rA REPOS=(
   [argana]='https://github.com/Arcanada-one/argana.git'
   # KCP-0005: the private health-stub API runs only on this host behind nginx.
   [contract-place-api]='https://github.com/Arcanada-one/contract-place-api.git'
-  [doc-md-html]='https://github.com/Arcanada-one/doc-md-html.git'
   # KCP-0017: separate project checkout and Compose identity, never the shared
   # Scrutator checkout or its transaction.
   [knowledge-contract-scrutator]='https://github.com/Arcanada-one/contract-place-api.git'
@@ -173,7 +172,7 @@ declare -rA COMPOSE=(
   [langfuse-deploy]='docker-compose.yml'
   [argana]='docker-compose.yml'
   [contract-place-api]='docker-compose.yml'
-  [doc-md-html]='docker-compose.arcanada.yml'
+  [document-conversion]='docker-compose.arcanada.yml'
   [knowledge-contract-scrutator]='deploy/knowledge-contract-scrutator/compose.yml'
   [kc-corpus-scrutator]='instances/kc-corpus/docker-compose.yml'
   [observability-stack]='docker-compose.yml'
@@ -196,7 +195,6 @@ declare -rA AUTH=(
   # stdin read.
   [argana]='github-token'
   [contract-place-api]='github-token'
-  [doc-md-html]='github-token'
   [knowledge-contract-scrutator]='github-token'
   [observability-stack]='github-token'
   [agent-mailbox]='github-token'
@@ -246,7 +244,6 @@ declare -rA PROJECT=(
   [argana]='argana'
   # A new stack with no existing containers or volumes to adopt.
   [contract-place-api]='contract-place-api'
-  [doc-md-html]='doc-md-html'
   [knowledge-contract-scrutator]='knowledge-contract-scrutator'
   [kc-corpus-scrutator]='kc-corpus-scrutator'
   # Pinned to the name the ALREADY-RUNNING stack carries
@@ -272,10 +269,10 @@ declare -rA ENVFILE=(
   # Operator-maintained, already root-owned where it lives.
   [langfuse-deploy]='/etc/langfuse-deploy/.env'
   [model-connector]='model-connector.env'
-  # Conversion Arcana (doc-md-html, Muneral 8e4cd46e): conversion-only API. The root-owned file holds
+  # Conversion-only API. The root-owned file holds
   # only the reviewed allowlist (API_KEYS, JWT_SECRET, MONGODB_URI/DATABASE, CORS_ORIGINS, rate limits);
   # payment, wallet, mail, AWS, OAuth and Telegram variables are never placed in it.
-  [doc-md-html]='doc-md-html.env'
+  [document-conversion]='managed'
   # INFRA-0417: the stt-whisper stack had no managed environment at all — its
   # bind address was a literal machine IP written into the compose file. The
   # address is now ${STT_BIND_IP}, which has to come from somewhere root-owned.
@@ -341,7 +338,7 @@ declare -rA BUILDSHA=(
   [muneral]='yes'
   # The build passes the broker-owned checkout HEAD into the image; /health reports it.
   [contract-place-api]='yes'
-  [doc-md-html]='yes'
+  [document-conversion]='yes'
   [kc-corpus-scrutator]='yes'
 )
 # Services whose compose file interpolates IMAGE_TAG to select a PRE-BUILT
@@ -380,8 +377,6 @@ declare -rA CONTAINER=(
   # (arc2/a2-102-argana-secret-path-and-deploy); it declares no
   # `container_name`, so Compose derives the name rather than being told it.
   [argana]='argana-argana-1'
-  # Conversion Arcana: container_name is pinned in docker-compose.arcanada.yml.
-  [doc-md-html]='doc-md-html-api'
   [kc-corpus-scrutator]='kc-corpus-scrutator-scrutator-1'
   # <project>-<service>-1
   [talomnia-backend]='talomnia-backend-talomnia-backend-1'
@@ -396,8 +391,6 @@ declare -rA MAXAGE=(
   # is slack, not a budget. 600 still fails a deploy that recreated nothing,
   # which is the only thing this check is for.
   [argana]='600'
-  # `up` follows `build` in the same deploy; 600s still fails a deploy that recreated nothing.
-  [doc-md-html]='600'
   [kc-corpus-scrutator]='600'
   [talomnia-backend]='600'
 )
@@ -430,12 +423,17 @@ validate_sha() {
   [[ "$1" =~ ^[0-9a-f]{40}$ ]] || die 'release sha must be 40 lowercase hex'
   printf '%s' "$1"
 }
-checkout_dir() { printf '%s/%s' "$STATE_ROOT" "$1"; }
+checkout_dir() {
+  local name="$1"
+  if [[ "$name" == document-conversion ]]; then name="${conversion_stem:?}"; fi
+  printf '%s/%s' "$STATE_ROOT" "$name"
+}
 head_sha() { "$GIT" -C "$(checkout_dir "$1")" rev-parse HEAD; }
 
 env_path() {
   local svc="$1"
   local v="${ENVFILE[$svc]}"
+  if [[ "$svc" == document-conversion ]]; then v="${conversion_stem:?}.env"; fi
   if [[ "$v" == /* ]]; then printf '%s' "$v"; else printf '%s/%s' "$ENV_ROOT" "$v"; fi
 }
 
@@ -450,7 +448,9 @@ set_compose_argv() {
   local svc="$1" file
   file="$(checkout_dir "$svc")/${COMPOSE[$svc]}"
   [[ -f "$file" && ! -L "$file" ]] || die 'compose file missing or not a regular file'
-  if [[ -n "${PROJECT[$svc]+set}" ]]; then
+  if [[ "$svc" == document-conversion ]]; then
+    COMPOSE_ARGV=(compose -p "${conversion_stem:?}" -f "$file")
+  elif [[ -n "${PROJECT[$svc]+set}" ]]; then
     COMPOSE_ARGV=(compose -p "${PROJECT[$svc]}" -f "$file")
   else
     COMPOSE_ARGV=(compose -f "$file")
@@ -590,23 +590,44 @@ require_clean_tracked_state() {
 # per-path action. After the checkout the exact commit and a fully clean tracked state are verified before
 # BROKER_SYNC_PASS is printed.
 cmd_sync() {
-  local svc="$1" sha="$2" dir
+  local svc="$1" sha="$2" freshness="${3:-}" dir
+  local -a git_transport=("$GIT")
+  local origin
+  if [[ "$svc" == document-conversion ]]; then
+    git_transport=(conversion_git)
+    origin="${conversion_origin:?}"
+  else
+    origin="${REPOS[$svc]}"
+  fi
   dir="$(checkout_dir "$svc")"
   [[ -z "${AUTH[$svc]+set}" ]] || read_fetch_credential
   if [[ ! -d "$dir/.git" ]]; then
     install -d -m 0755 -o root -g root "$STATE_ROOT"
-    "$GIT" clone --quiet "${REPOS[$svc]}" "$dir"
+    "${git_transport[@]}" clone --quiet "$origin" "$dir"
   fi
   require_clean_tracked_state "$dir" "$svc" before-checkout
-  "$GIT" -C "$dir" fetch --quiet origin main
+  if [[ "$svc" == document-conversion && "$freshness" == current ]]; then
+    # Use the compiled origin and a fresh ref for this transaction.
+    "${git_transport[@]}" -C "$dir" fetch --quiet --no-tags \
+      "$origin" '+refs/heads/main:refs/remotes/origin/main'
+    [[ "$("$GIT" -C "$dir" rev-parse --verify refs/remotes/origin/main)" == "$sha" ]] ||
+      die 'refusing: requested commit is no longer the main tip'
+  else
+    "${git_transport[@]}" -C "$dir" fetch --quiet origin main
+  fi
+  sync_verified_checkout "$svc" "$sha" "$dir"
+}
+
+sync_verified_checkout() {
+  local svc="$1" sha="$2" dir="$3"
   "$GIT" -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null || die 'sha not found after fetch'
   "$GIT" -C "$dir" merge-base --is-ancestor "$sha" origin/main ||
     die 'refusing: sha is not reachable from origin/main'
-  "$GIT" -C "$dir" checkout --quiet --detach "$sha"
+  "$GIT" -C "$dir" checkout --quiet --detach "$sha" || return 1
   # node_modules is survivable build state, not repo content: wiping it turns
   # every deploy into a cold install. Everything else untracked goes.
-  "$GIT" -C "$dir" clean -qxdff -e node_modules
-  install_env "$svc"
+  "$GIT" -C "$dir" clean -qxdff -e node_modules || return 1
+  install_env "$svc" || return 1
   [[ "$(head_sha "$svc")" == "$sha" ]] || die 'BROKER_SYNC_FAILED_VERIFY: HEAD is not the requested sha'
   require_clean_tracked_state "$dir" "$svc" after-checkout
   printf 'BROKER_SYNC_PASS service=%s sha=%s\n' "$svc" "$(head_sha "$svc")"
@@ -623,10 +644,390 @@ cmd_build() {
   "$DOCKER" "${COMPOSE_ARGV[@]}" build
 }
 cmd_up() {
-  require_checkout "$1"; compose_env "$1"; set_compose_argv "$1"
-  [[ "$1" != kc-corpus-scrutator ]] || kcc_config_contract
-  "$DOCKER" "${COMPOSE_ARGV[@]}" up -d
+  local svc="$1"
+  shift
+  require_checkout "$svc"; compose_env "$svc"; set_compose_argv "$svc"
+  [[ "$svc" != kc-corpus-scrutator ]] || kcc_config_contract
+  "$DOCKER" "${COMPOSE_ARGV[@]}" up -d "$@"
 }
+
+# The operator binds the private source through a root-owned data file. The
+# repository basename retains the existing checkout, environment and Compose names.
+conversion_load_source() {
+  local file="$ENV_ROOT/document-conversion.source" origin
+  [[ -d "$ENV_ROOT" && ! -L "$ENV_ROOT" &&
+    "$(stat -c '%u:%a' "$ENV_ROOT")" == 0:700 ]] || die 'unsafe conversion configuration directory'
+  [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%a' "$file")" == 0:600 ]] ||
+    die 'conversion source configuration missing or unsafe'
+  origin="$(<"$file")"
+  [[ "$origin" =~ ^https://github\.com/Arcanada-one/([a-z][a-z0-9-]{0,39})(\.git)?$ ]] ||
+    die 'invalid conversion source'
+  conversion_stem="${BASH_REMATCH[1]}"
+  [[ "$conversion_stem" != document-conversion && -z "${REPOS[$conversion_stem]+set}" ]] ||
+    die 'conversion state would overlap an existing service'
+  conversion_origin="$origin"
+}
+
+conversion_state_dir() {
+  local state="$STATE_ROOT/.document-conversion"
+  [[ -d "$STATE_ROOT" && ! -L "$STATE_ROOT" &&
+    "$(stat -c '%u:%a' "$STATE_ROOT")" == 0:755 ]] || die 'unsafe deploy state root'
+  if [[ ! -e "$state" && ! -L "$state" ]]; then
+    mkdir -m 0700 "$state" || [[ -d "$state" ]] || die 'cannot create conversion deploy state'
+  fi
+  [[ -d "$state" && ! -L "$state" &&
+    "$(stat -c '%u:%a' "$state")" == 0:700 ]] || die 'unsafe conversion deploy state'
+  printf '%s\n' "$state"
+}
+
+conversion_enabled() {
+  local file="$conversion_state/enabled"
+  [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%a' "$file")" == 0:600 &&
+    "$(<"$file")" == 1 ]]
+}
+
+conversion_root_operator() {
+  [[ "$EUID" == 0 && "${SUDO_UID:-0}" == 0 && "${SUDO_USER:-root}" == root ]] ||
+    die 'direct Root operation required'
+}
+
+conversion_read_token() {
+  IFS= read -r -t 10 conversion_token || [[ -n "$conversion_token" ]] ||
+    die 'conversion fetch credential required on stdin'
+  [[ "$conversion_token" =~ ^[A-Za-z0-9_.-]{20,512}$ ]] || die 'malformed conversion fetch credential'
+}
+
+# Each Git transport gets a private, unlinked config descriptor, never the
+# credential bytes in argv or an environment variable. Other children get no FD.
+conversion_git() (
+  local cfg fd header
+  umask 077
+  header="$(printf 'x-access-token:%s' "$conversion_token" | base64 -w0)" || return 1
+  cfg="$(mktemp "$conversion_state/.git.XXXXXXXX")" || return 1
+  trap 'rm -f -- "$cfg"' EXIT
+  printf '[http "%s"]\n\textraHeader = Authorization: Basic %s\n' "$conversion_origin" "$header" >"$cfg" || return 1
+  exec {fd}<"$cfg" || return 1
+  rm -- "$cfg" || return 1
+  trap - EXIT
+  /usr/bin/env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="/proc/self/fd/$fd" \
+    GIT_TERMINAL_PROMPT=0 "$GIT" -c credential.helper= -c http.followRedirects=false \
+    -c http.lowSpeedLimit=1 -c http.lowSpeedTime=15 "$@"
+)
+
+conversion_require_checkout_control() {
+  local path mode
+  for path in "$1" "$1/.git"; do
+    [[ -d "$path" && ! -L "$path" && "$(stat -c '%u' -- "$path")" == 0 ]] ||
+      die 'unsafe conversion checkout owner or path'
+    mode="$(stat -c '%a' -- "$path")"
+    (( (8#$mode & 8#022) == 0 )) || die 'writable conversion checkout'
+  done
+}
+
+conversion_assert_main() {
+  local sha="$1" observed
+  observed="$(conversion_git ls-remote --exit-code "$conversion_origin" refs/heads/main)" ||
+    die 'could not verify live conversion main'
+  [[ "$observed" == "$sha"$'\t'refs/heads/main ]] || die 'conversion request no longer matches live main'
+}
+
+conversion_live_approval() {
+  local expected_sha="$1" expected_attempt="$2" sha attempt expires image extra now
+  local file="$conversion_state/approval"
+  [[ -e "$file" || -L "$file" ]] || return 1
+  [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%a' "$file")" == 0:600 ]] || return 2
+  IFS=' ' read -r sha attempt expires image extra <"$file" || return 2
+  [[ "$expires" =~ ^[1-9][0-9]{0,9}$ && "$image" =~ ^sha256:[0-9a-f]{64}$ && -z "$extra" ]] || return 2
+  now="$(date +%s)" && [[ "$now" =~ ^[0-9]{1,10}$ ]] || return 2
+  [[ "$sha" == "$expected_sha" && "$attempt" == "$expected_attempt" && "$now" -lt "$expires" ]] || return 1
+  printf '%s %s\n' "$image" "$expires"
+}
+
+conversion_image_id() {
+  "$DOCKER" image inspect "$conversion_stem-api:latest" --format '{{.Id}}'
+}
+
+conversion_running_image() {
+  "$DOCKER" inspect --type container "$conversion_stem-api" --format '{{if .State.Running}}{{.Image}}{{end}}'
+}
+
+conversion_load_readiness_key() {
+  local file="$ENV_ROOT/document-conversion.readiness"
+  local -a key_lines
+  [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%a' -- "$file")" == 0:600 ]] ||
+    die 'conversion readiness credential missing or unsafe'
+  mapfile -t -n 2 key_lines <"$file" || die 'cannot read conversion readiness credential'
+  [[ "${#key_lines[@]}" == 1 && "${#key_lines[0]}" -le 512 &&
+    "${key_lines[0]}" =~ ^[A-Za-z0-9._~+/-]+=*$ ]] || die 'invalid conversion readiness credential'
+  conversion_readiness_key="${key_lines[0]}"
+}
+
+conversion_health_json() {
+  local suffix="$1" response
+  local -a request=(--disable --noproxy '*' --proto '=http' --no-location --fail --silent
+    --connect-timeout 2 --max-time 3 --max-filesize 16384 --write-out '\n%{http_code}'
+    "http://127.0.0.1:52001/api/v1/health${suffix}")
+  # Validate raw bytes before shell capture, which discards NUL bytes, or jq,
+  # which collapses duplicate object members.
+  response="$(
+    if [[ "$suffix" == /database ]]; then
+      printf 'Authorization: Bearer %s\n' "$conversion_readiness_key" |
+        "$CURL" "${request[@]}" --header @-
+    else
+      "$CURL" "${request[@]}"
+    fi | /usr/bin/python3 -I -c '
+import json
+import sys
+
+def unique_members(pairs):
+    members = {}
+    for key, value in pairs:
+        if key in members:
+            raise ValueError("duplicate member")
+        members[key] = value
+    return members
+
+def reject_constant(_):
+    raise ValueError("invalid JSON constant")
+
+response = sys.stdin.buffer.read(16384 + len(b"\n200") + 1)
+body, separator, code = response.rpartition(b"\n")
+if not separator or code != b"200" or len(body) > 16384:
+    sys.exit(1)
+try:
+    document = json.loads(body.decode("utf-8"), object_pairs_hook=unique_members,
+                          parse_constant=reject_constant)
+except (ValueError, RecursionError):
+    sys.exit(1)
+if not isinstance(document, dict):
+    sys.exit(1)
+sys.stdout.buffer.write(body)
+'
+  )" || return 1
+  printf '%s' "$response"
+}
+
+conversion_served_sha() {
+  conversion_health_json '' |
+    /usr/bin/jq -ers 'select(length == 1) | .[0] | select(.status == "ok") |
+      .commit | strings | select(test("\\A[0-9a-f]{40}\\z"))' 2>/dev/null
+}
+
+conversion_probe_mode() {
+  local endpoint="$1" sha="$2"
+  conversion_health_json "$endpoint" |
+    /usr/bin/jq -ers --arg endpoint "$endpoint" --arg sha "$sha" '
+      select(length == 1) | .[0] | select(.status == "ok") |
+      select($endpoint == "/database" or (.check == "synthetic_conversion" and .pair == "markdown->markdown")) |
+      if .commit == $sha then "marked" elif has("commit") | not then "unmarked" else empty end
+    ' 2>/dev/null
+}
+
+conversion_release_mode() {
+  local sha="$1" image="$2" conversion database
+  [[ "$(conversion_running_image)" == "$image" && "$(conversion_served_sha)" == "$sha" ]] &&
+    conversion="$(conversion_probe_mode /conversion "$sha")" &&
+    database="$(conversion_probe_mode /database "$sha")" &&
+    [[ "$conversion" == "$database" &&
+       "$(conversion_served_sha)" == "$sha" && "$(conversion_running_image)" == "$image" ]] || return 1
+  printf '%s\n' "$conversion"
+}
+
+conversion_wait_ready() {
+  local sha="$1" image="$2" minimum="$3" try observed
+  for ((try=0; try<15; try++)); do
+    if observed="$(conversion_release_mode "$sha" "$image")" &&
+      [[ "$observed" == marked || "$observed" == "$minimum" ]]; then
+      printf '%s\n' "$observed"
+      return 0
+    fi
+    if ((try < 14)); then sleep 2; fi
+  done
+  return 1
+}
+
+conversion_start() (
+  local sha="$1"
+  set_compose_argv document-conversion
+  BUILD_SHA="$sha" "$DOCKER" "${COMPOSE_ARGV[@]}" up -d --force-recreate --no-build --pull never
+)
+
+conversion_record_line() {
+  printf '%s %s %s %s %s %s %s %s\n' "$1" "$recovery_sha" "$recovery_image" "$recovery_mode" \
+    "$candidate_sha" "$candidate_image" "$candidate_attempt" "$candidate_token_digest"
+}
+
+conversion_record_state() (
+  local record
+  record="$(mktemp "$conversion_state/.recovery.XXXXXXXX")" || return 1
+  trap 'rm -f -- "$record"' EXIT
+  conversion_record_line "$1" >"$record" && mv -T -- "$record" "$conversion_state/recovery"
+)
+
+conversion_read_recovery() {
+  local file="$conversion_state/recovery" record extra
+  [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%a' "$file")" == 0:600 ]] || return 1
+  record="$(<"$file")"
+  [[ "$record" != *$'\n'* ]] &&
+    IFS=' ' read -r recovery_status recovery_sha recovery_image recovery_mode \
+      candidate_sha candidate_image candidate_attempt candidate_token_digest extra <<<"$record" || return 1
+  [[ "$recovery_status" =~ ^(pending|awaiting-readback|verified)$ &&
+     "$recovery_sha" =~ ^[0-9a-f]{40}$ && "$recovery_image" =~ ^sha256:[0-9a-f]{64}$ &&
+     "$recovery_mode" =~ ^(marked|unmarked)$ && "$candidate_sha" =~ ^[0-9a-f]{40}$ &&
+     "$candidate_image" =~ ^sha256:[0-9a-f]{64}$ && "$candidate_attempt" =~ ^[1-9][0-9]{0,19}\.[1-9][0-9]{0,9}$ &&
+     "$candidate_token_digest" =~ ^[0-9a-f]{64}$ && -z "$extra" ]]
+}
+
+conversion_token_digest() {
+  local digest
+  digest="$(printf '%s' "$conversion_token" | /usr/bin/sha256sum)" || return 1
+  printf '%s\n' "${digest%% *}"
+}
+
+conversion_restore() {
+  local dir="$1" observed
+  conversion_record_state pending || return 1
+  rm -f -- "$conversion_state/approval" || return 1
+  require_clean_tracked_state "$dir" document-conversion before-rollback
+  sync_verified_checkout document-conversion "$recovery_sha" "$dir" || return 1
+  [[ "$("$DOCKER" image inspect "$conversion_stem-api:recovery-${recovery_image#sha256:}" --format '{{.Id}}')" == "$recovery_image" ]] ||
+    return 1
+  "$DOCKER" image tag "$recovery_image" "$conversion_stem-api:latest" || return 1
+  conversion_start "$recovery_sha" &&
+    observed="$(conversion_wait_ready "$recovery_sha" "$recovery_image" "$recovery_mode")" || return 1
+  rm -- "$conversion_state/recovery" || return 1
+  printf 'CONVERSION_ROLLBACK_VERIFIED sha=%s image=%s readiness=%s\n' "$recovery_sha" "$recovery_image" "$observed"
+}
+
+conversion_dispatch() (
+  set +x
+  set +a
+  unset conversion_token conversion_readiness_key
+  local conversion_token='' conversion_readiness_key='' conversion_state conversion_stem conversion_origin
+  local recovery_status recovery_sha recovery_image recovery_mode
+  local candidate_sha candidate_image candidate_attempt candidate_token_digest
+  local action="$1" sha attempt image pending dir approval rechecked now
+  shift
+  case "$action" in
+    prepare-current|recover-current) conversion_root_operator ;;
+    current-status|begin-current|confirm-current|rollback-current)
+      [[ "${SUDO_USER:-}" == ci-runner-conversion ]] || die 'dedicated conversion runner required' ;;
+    *) die 'unsupported conversion operation' ;;
+  esac
+  conversion_state="$(conversion_state_dir)"
+  if [[ "$action" != recover-current ]]; then
+    [[ $# -eq 2 ]] || die 'expected a source SHA and workflow run attempt'
+    sha="$(validate_sha "$1")"
+    attempt="$2"
+    [[ "$attempt" =~ ^[1-9][0-9]{0,19}\.[1-9][0-9]{0,9}$ ]] || die 'invalid workflow run attempt'
+  else
+    [[ $# -eq 0 ]] || die 'recovery takes no arguments'
+  fi
+  if [[ "$action" == current-status ]]; then
+    if ! conversion_enabled; then
+      echo 'CONVERSION_CURRENT_V3 disabled'
+    elif image="$(conversion_live_approval "$sha" "$attempt")"; then
+      echo 'CONVERSION_CURRENT_V3 ready'
+    else
+      [[ "$?" -eq 1 ]] || die 'cannot read conversion approval'
+      echo 'CONVERSION_CURRENT_V3 pending'
+    fi
+    return
+  fi
+  exec 9>"$conversion_state/lock"
+  flock -n 9 || die 'another conversion operation holds the lock'
+  conversion_load_source
+  dir="$(checkout_dir document-conversion)"
+  if [[ -e "$dir" || -L "$dir" ]]; then conversion_require_checkout_control "$dir"; fi
+  if [[ "$action" == recover-current ]]; then
+    conversion_read_recovery || die 'no valid conversion recovery record'
+    conversion_load_readiness_key
+    conversion_restore "$dir" || die 'conversion recovery was not verified'
+    return
+  fi
+  if [[ "$action" == confirm-current || "$action" == rollback-current ]]; then
+    conversion_read_recovery || die 'no valid conversion recovery record'
+    [[ "$recovery_status" != verified && "$candidate_sha" == "$sha" && "$candidate_attempt" == "$attempt" ]] ||
+      die 'no unresolved conversion transaction for this attempt'
+    conversion_read_token
+    [[ "$(conversion_token_digest)" == "$candidate_token_digest" ]] || die 'conversion transaction credential mismatch'
+    unset conversion_token
+    conversion_load_readiness_key
+    if [[ "$action" == rollback-current ]]; then
+      conversion_restore "$dir" || die 'conversion recovery was not verified'
+      return
+    fi
+    conversion_enabled || die 'conversion deployment disabled'
+    [[ "$recovery_status" == awaiting-readback ]] || die 'conversion transaction requires recovery'
+    [[ "$(conversion_release_mode "$sha" "$candidate_image")" == marked ]] ||
+      die 'conversion candidate readiness was not verified'
+    conversion_record_state verified || die 'cannot finalize conversion transaction'
+    printf 'CONVERSION_CONFIRMED sha=%s image=%s\n' "$sha" "$candidate_image"
+    return
+  fi
+  conversion_enabled || die 'conversion deployment disabled'
+  if [[ -e "$conversion_state/recovery" || -L "$conversion_state/recovery" ]]; then
+    conversion_read_recovery || die 'invalid conversion recovery record'
+    [[ "$recovery_status" == verified ]] || die 'unresolved conversion recovery'
+  fi
+  conversion_read_token
+  if [[ "$action" == prepare-current ]]; then
+    rm -f -- "$conversion_state/approval"
+    cmd_sync document-conversion "$sha" current
+    cmd_build document-conversion
+    image="$(conversion_image_id)"
+    [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid prepared conversion image'
+    pending="$(mktemp "$conversion_state/.approval.XXXXXXXX")"
+    trap 'rm -f -- "$pending"' EXIT
+    conversion_assert_main "$sha"
+    now="$(date +%s)" && [[ "$now" =~ ^[0-9]{1,10}$ ]] || die 'cannot determine conversion approval lifetime'
+    printf '%s %s %s %s\n' "$sha" "$attempt" "$((now + 900))" "$image" >"$pending"
+    mv -T -- "$pending" "$conversion_state/approval"
+    printf 'CONVERSION_PREPARED sha=%s attempt=%s\n' "$sha" "$attempt"
+    return
+  fi
+
+  approval="$(conversion_live_approval "$sha" "$attempt")" || die 'no current conversion approval'
+  image="${approval%% *}"
+  conversion_load_readiness_key
+  require_clean_tracked_state "$dir" document-conversion before-activation
+  [[ "$(head_sha document-conversion)" == "$sha" ]] || die 'prepared conversion checkout changed'
+  [[ "$(conversion_image_id)" == "$image" ]] || die 'prepared conversion image changed'
+  recovery_sha="$(conversion_served_sha)" || die 'no verified serving conversion predecessor'
+  recovery_image="$(conversion_running_image)" || die 'no running conversion predecessor'
+  [[ "$recovery_image" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid serving conversion image'
+  "$GIT" -C "$dir" merge-base --is-ancestor "$recovery_sha" "$sha" ||
+    die 'serving conversion predecessor is not in the approved lineage'
+  recovery_mode="$(conversion_release_mode "$recovery_sha" "$recovery_image")" &&
+    [[ "$recovery_mode" == marked || "$recovery_sha" != "$sha" ]] ||
+    die 'serving conversion predecessor failed functional readiness'
+  candidate_sha="$sha"
+  candidate_image="$image"
+  candidate_attempt="$attempt"
+  candidate_token_digest="$(conversion_token_digest)" || die 'cannot bind conversion transaction credential'
+  # Pin the serving image before cutover, after confirming the approved image.
+  "$DOCKER" image tag "$recovery_image" "$conversion_stem-api:recovery-${recovery_image#sha256:}"
+  pending="$(mktemp "$conversion_state/.recovery.XXXXXXXX")"
+  trap 'rm -f -- "$pending"' EXIT
+  conversion_record_line pending >"$pending"
+  conversion_assert_main "$sha"
+  unset conversion_token
+  [[ "$(conversion_image_id)" == "$image" ]] || die 'prepared conversion image changed'
+  rechecked="$(conversion_live_approval "$sha" "$attempt")" && [[ "$rechecked" == "$approval" ]] ||
+    die 'conversion approval expired or changed before cutover'
+  rm -- "$conversion_state/approval"
+  mv -T -- "$pending" "$conversion_state/recovery"
+  trap - EXIT
+  if conversion_start "$sha" && conversion_wait_ready "$sha" "$image" marked >/dev/null; then
+    if conversion_record_state awaiting-readback; then
+      printf 'CONVERSION_AWAITING_READBACK sha=%s image=%s\n' "$sha" "$image"
+      return
+    fi
+  fi
+  conversion_restore "$dir" || die 'conversion deployment failed and recovery was not verified'
+  die 'conversion deployment failed; predecessor restored and verified'
+)
+
 cmd_ps()    { require_checkout "$1"; compose_env "$1"; set_compose_argv "$1"; "$DOCKER" "${COMPOSE_ARGV[@]}" ps; }
 cmd_logs() {
   local n="${2:-100}"
@@ -1389,8 +1790,14 @@ usage='usage: <service> {sync <sha>|pull|build|up|ps|logs [n]|migrate|tag-rotate
 
 main() {
   [[ $# -ge 2 ]] || die "$usage"
-  local svc action
-  svc="$(validate_service "$1")"; action="$2"; shift 2
+  local svc="$1" action="$2"
+  shift 2
+  if [[ "$svc" == document-conversion ]]; then
+    conversion_dispatch "$action" "$@"
+    return
+  fi
+  [[ "${SUDO_USER:-}" != ci-runner-conversion ]] || die 'conversion runner is service-scoped'
+  svc="$(validate_service "$svc")"
   if [[ "$svc" == knowledge-contract-scrutator ]]; then
     case "$action" in
       kc-deploy) [[ $# -eq 1 ]] || die 'kc-deploy takes one main sha'
