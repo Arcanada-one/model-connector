@@ -154,6 +154,9 @@ declare -rA REPOS=(
   [agent-mailbox]='https://github.com/Arcanada-one/agent-mailbox.git'
   # Private repository (AUTH row). Pre-built private GHCR image, like verdicus.
   [talomnia-backend]='https://github.com/Arcanada-one/talomnia-backend.git'
+  # Pages Arcana (PA-08): public repository (deliberately no AUTH row); builds
+  # locally with BUILD_SHA and binds dual loopback origins (3810 API, 3811 renderer).
+  [pages-arcana]='https://github.com/Arcanada-one/pages-arcana.git'
 )
 declare -rA COMPOSE=(
   # INFRA-0417: model-connector's OWN stack, not the whisper side-stack. The
@@ -178,6 +181,7 @@ declare -rA COMPOSE=(
   [observability-stack]='docker-compose.yml'
   [agent-mailbox]='docker-compose.yml'
   [talomnia-backend]='docker-compose.prod.yml'
+  [pages-arcana]='docker-compose.prod.yml'
 )
 # Private repositories whose fetch needs a credential on stdin.
 declare -rA AUTH=(
@@ -254,6 +258,7 @@ declare -rA PROJECT=(
   # Live container labels: com.docker.compose.project=agent-mailbox (measured).
   [agent-mailbox]='agent-mailbox'
   [talomnia-backend]='talomnia-backend'
+  [pages-arcana]='pages-arcana'
 )
 # Root-owned environment file. A bare name resolves under ENV_ROOT; an absolute
 # path is used as given, so a service whose env is already root-owned somewhere
@@ -298,6 +303,9 @@ declare -rA ENVFILE=(
   [agent-mailbox]='/etc/arcanada/deploy-env/agent-mailbox.env'
   # Root-owned, installed by the operator; the host port is chosen at installation.
   [talomnia-backend]='talomnia-backend.env'
+  # Root-owned under ENV_ROOT (0600); holds dual-origin URLs, Auth Arcana config,
+  # PUBLIC_BETA_UPLOADS_ENABLED flag, and Cloudflare purge hook credentials.
+  [pages-arcana]='pages-arcana.env'
 )
 # A release script inside the checkout that already encapsulates the whole
 # deploy. Running it as root is the same trust boundary the broker already
@@ -340,6 +348,7 @@ declare -rA BUILDSHA=(
   [contract-place-api]='yes'
   [document-conversion]='yes'
   [kc-corpus-scrutator]='yes'
+  [pages-arcana]='yes'
 )
 # Services whose compose file interpolates IMAGE_TAG to select a PRE-BUILT
 # image from a registry. The broker supplies it from its own checkout HEAD, so
@@ -380,6 +389,8 @@ declare -rA CONTAINER=(
   [kc-corpus-scrutator]='kc-corpus-scrutator-scrutator-1'
   # <project>-<service>-1
   [talomnia-backend]='talomnia-backend-talomnia-backend-1'
+  # Pinned container_name in docker-compose.prod.yml
+  [pages-arcana]='pages-arcana'
 )
 declare -rA MAXAGE=(
   [opsbot]='300'
@@ -393,6 +404,7 @@ declare -rA MAXAGE=(
   [argana]='600'
   [kc-corpus-scrutator]='600'
   [talomnia-backend]='600'
+  [pages-arcana]='600'
 )
 # Fixed argv for the module-load smoke check. Compiled in, so the word
 # splitting below is on a constant, not on caller input.
