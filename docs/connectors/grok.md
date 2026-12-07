@@ -56,7 +56,7 @@ GROK_MAX_CONCURRENCY=10       # Optional — default 10
 ### Basic call
 
 ```bash
-curl -X POST https://connector.arcanada.one/connectors/grok/execute \
+curl -X POST https://connector.arcanada.ai/connectors/grok/execute \
   -H "Authorization: Bearer $MC_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -68,7 +68,7 @@ curl -X POST https://connector.arcanada.one/connectors/grok/execute \
 ### Reasoning model
 
 ```bash
-curl -X POST https://connector.arcanada.one/connectors/grok/execute \
+curl -X POST https://connector.arcanada.ai/connectors/grok/execute \
   -H "Authorization: Bearer $MC_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -80,7 +80,7 @@ curl -X POST https://connector.arcanada.one/connectors/grok/execute \
 ### Structured output
 
 ```bash
-curl -X POST https://connector.arcanada.one/connectors/grok/execute \
+curl -X POST https://connector.arcanada.ai/connectors/grok/execute \
   -H "Authorization: Bearer $MC_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{

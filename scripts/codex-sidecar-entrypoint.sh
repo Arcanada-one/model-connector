@@ -5,7 +5,7 @@
 # tmpfs-backed location. The blob never lands on the image filesystem (T1 mitigation).
 #
 # Required env:
-#   VAULT_ADDR              — e.g. https://vault.arcanada.one:8200 (Tailscale-only)
+#   VAULT_ADDR              — e.g. https://vault.arcanada.ai:8200 (Tailscale-only)
 #   VAULT_ROLE_ID           — AppRole role-id (mounted via secret/env)
 #   VAULT_SECRET_ID         — AppRole secret-id (rotated, short-lived)
 #   VAULT_KV_PATH           — default arcanada/prod/env/codex-cli

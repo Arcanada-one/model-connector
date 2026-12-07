@@ -23,7 +23,7 @@ This is IaC-authored only (CONN-0218 backlog sweep). Installing requires:
    no write). Vault provisioning is a hard-gated action, not done here.
 2. Create `/etc/arcanada/codex-oauth-staleness-probe.env` on arcana-prod:
    ```
-   VAULT_ADDR=https://vault.arcanada.one:8200
+   VAULT_ADDR=https://vault.arcanada.ai:8200
    VAULT_ROLE_ID=<probe-read-role-id>
    VAULT_SECRET_ID=<probe-read-role-secret-id>
    OPSBOT_API_KEY=<ops-bot-bearer-key>

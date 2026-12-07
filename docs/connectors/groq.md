@@ -62,7 +62,7 @@ GROQ_MAX_CONCURRENCY=10       # Optional
 ### Free-tier classification (sub-second)
 
 ```bash
-curl -X POST https://connector.arcanada.one/connectors/groq/execute \
+curl -X POST https://connector.arcanada.ai/connectors/groq/execute \
   -H "Authorization: Bearer $MC_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -75,7 +75,7 @@ curl -X POST https://connector.arcanada.one/connectors/groq/execute \
 ### Structured JSON
 
 ```bash
-curl -X POST https://connector.arcanada.one/connectors/groq/execute \
+curl -X POST https://connector.arcanada.ai/connectors/groq/execute \
   -H "Authorization: Bearer $MC_API_KEY" \
   -d '{
     "prompt": "Extract entities: Pavel deploys MC to PROD on Mondays.",

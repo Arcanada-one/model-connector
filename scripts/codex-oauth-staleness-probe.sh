@@ -29,7 +29,7 @@
 #   VAULT_SECRET_ID  — AppRole secret-id
 #
 # Optional env:
-#   OPSBOT_URL       — default https://ops.arcanada.one/events
+#   OPSBOT_URL       — default https://ops.arcanada.ai/events
 #   OPSBOT_API_KEY   — Ops Bot Bearer key; unset = probe still runs, logs the
 #                      age, writes the metric, but skips the alert POST
 #                      (fail-open on notification, never fail-open on the
@@ -52,7 +52,7 @@ METRIC_FILE="${METRIC_FILE:-/var/lib/node_exporter/textfile_collector/codex_oaut
 STATE_DIR="${STATE_DIR:-/tmp/codex-oauth-staleness-state}"
 WARN_DAYS=10
 CRIT_DAYS=14
-OPSBOT_URL="${OPSBOT_URL:-https://ops.arcanada.one/events}"
+OPSBOT_URL="${OPSBOT_URL:-https://ops.arcanada.ai/events}"
 
 while [ $# -gt 0 ]; do
     case "$1" in

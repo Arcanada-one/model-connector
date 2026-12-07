@@ -20,7 +20,7 @@ from .models import (
     FirstDispatchObservationV0,
 )
 
-DEFAULT_BASE_URL = "https://connector.arcanada.one"
+DEFAULT_BASE_URL = "https://connector.arcanada.ai"
 DEFAULT_TIMEOUT = 120.0
 
 
