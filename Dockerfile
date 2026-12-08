@@ -1,7 +1,7 @@
 # Oct 21 2026 Node.js security release. The tag names the patched line;
 # the index digest is what a rebuild actually pulls.
 FROM node:22.23.5-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS base
-RUN corepack enable && corepack prepare pnpm@latest --activate
+RUN corepack enable && corepack prepare pnpm@10.30.3 --activate
 WORKDIR /app
 
 FROM base AS deps
@@ -17,12 +17,6 @@ RUN npx prisma generate && pnpm build
 
 FROM base AS production
 ENV NODE_ENV=production
-
-# A2-228: the commit this image was built from, so /health can name it. Supplied by
-# docker-compose.yml from deploy/deploy.sh; empty in any build that does not pass it, which
-# /health reports as no build rather than as an old one.
-ARG MC_BUILD_SHA=
-ENV MC_BUILD_SHA=$MC_BUILD_SHA
 
 # Install CLI tools for connectors (glibc required — hence node:22.23.4-slim, not alpine)
 RUN npm install -g @anthropic-ai/claude-code @google/gemini-cli
@@ -71,6 +65,13 @@ RUN python3 -B /app/deploy/bench-receiving-package.py seal \
     && chmod 0555 /app/deploy && chmod 0444 /app/deploy/*
 
 COPY --chown=connector entrypoint.sh /usr/local/bin/entrypoint.sh
+
+# A2-228: the commit this image was built from, so /health can name it. Supplied by
+# docker-compose.yml from deploy/deploy.sh; empty in any build that does not pass it, which
+# /health reports as no build rather than as an old one.
+# Placed below CLI/apt/useradd/COPY layers so per-commit SHA changes never bust them.
+ARG MC_BUILD_SHA=
+ENV MC_BUILD_SHA=$MC_BUILD_SHA
 
 USER connector
 EXPOSE 3900

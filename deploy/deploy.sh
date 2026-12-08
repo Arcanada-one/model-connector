@@ -70,51 +70,100 @@ export MC_BUILD_SHA
 echo "[deploy] building MC_BUILD_SHA=${MC_BUILD_SHA:-(unknown)}"
 
 "${COMPOSE[@]}" build
-"${COMPOSE[@]}" up -d --no-build
 
-sleep 10
-curl -fsS -o /dev/null http://127.0.0.1:3900/health || {
-  echo 'FAIL: Model Connector health probe' >&2
+CONTAINER="model-connector-model-connector-1"
+PREV_IMAGE_ID="$(docker inspect --format '{{.Image}}' "${CONTAINER}" 2>/dev/null || true)"
+APP_IMAGE="$(docker inspect --format '{{.Config.Image}}' "${CONTAINER}" 2>/dev/null || true)"
+PREV_TAG=""
+if [[ -n "${PREV_IMAGE_ID}" && -n "${APP_IMAGE}" ]]; then
+  PREV_TAG="${APP_IMAGE%%:*}:previous"
+  docker tag "${PREV_IMAGE_ID}" "${PREV_TAG}"
+fi
+
+rollback() {
+  local reason="$1"
+  echo "FAIL: ${reason}" >&2
+  if [[ -n "${PREV_TAG}" && -n "${APP_IMAGE}" ]]; then
+    echo "[deploy] rolling back ${APP_IMAGE} to ${PREV_TAG}" >&2
+    docker tag "${PREV_TAG}" "${APP_IMAGE}" >&2 || true
+    "${COMPOSE[@]}" up -d --no-build >&2 || true
+  else
+    echo "[deploy] no :previous image captured; skipping rollback" >&2
+  fi
   exit 1
 }
 
-# ARAS-0071: apply schema migrations. Without this a schema change deploys as
-# CODE WITHOUT SCHEMA — which is exactly what happened to the credits tables:
-# they were created in test databases by `prisma db push` (which writes no
-# migration file), so every suite was green while production had no tables at
-# all. The failure was silent, because the settle path is non-fatal by design
-# and simply logged. Running it AFTER the health check keeps the ordering
-# honest: the container is already up and serving, so a migration failure is a
-# loud deploy failure rather than a boot loop.
-docker exec model-connector-model-connector-1 \
-  npx prisma migrate deploy \
-  || { echo "FAIL: prisma migrate deploy"; exit 1; }
+"${COMPOSE[@]}" up -d --no-build
 
-docker exec model-connector-model-connector-1 sh -c \
+# entrypoint.sh runs `prisma migrate deploy` before exec'ing node, so /health
+# only comes up after pending migrations succeed. Poll Docker health + /health
+# build SHA + /health/ready checks, and roll back to :previous on failure.
+POLL_ATTEMPTS="${DEPLOY_POLL_ATTEMPTS:-30}"
+POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-2}"
+verified=0
+health_status="unknown"
+for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
+  health_status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${CONTAINER}" 2>/dev/null || true)"
+  if [[ "${health_status}" == "healthy" ]]; then
+    health_json="$(curl -fsS --max-time 5 http://127.0.0.1:3900/health 2>/dev/null || true)"
+    ready_json="$(curl -fsS --max-time 5 http://127.0.0.1:3900/health/ready 2>/dev/null || true)"
+    if [[ -n "${health_json}" && -n "${ready_json}" ]] && python3 - "${MC_BUILD_SHA}" "${health_json}" "${ready_json}" <<'PY'
+import json
+import sys
+
+expected_sha = sys.argv[1].strip().lower()
+try:
+    health = json.loads(sys.argv[2])
+    ready = json.loads(sys.argv[3])
+except ValueError:
+    sys.exit(1)
+
+build_sha = ((health.get("build") or {}).get("sha") or "").strip().lower()
+checks = ready.get("checks") or {}
+if expected_sha and build_sha != expected_sha:
+    sys.exit(1)
+if checks.get("database") != "ok" or checks.get("requiredProviders") != "ok":
+    sys.exit(1)
+PY
+    then
+      verified=1
+      break
+    fi
+  fi
+  sleep "${POLL_INTERVAL}"
+done
+
+if [[ "${verified}" != 1 ]]; then
+  rollback "Model Connector readiness verification failed (health=${health_status:-unknown})"
+fi
+
+docker exec "${CONTAINER}" sh -c \
   'test -n "$CODEX_BINARY_PATH" && test -n "$CODEX_HOME" && test -n "$CODEX_VAULT_ROLE_ID" && test -n "$CODEX_VAULT_SECRET_ID"' \
-  || { echo "FAIL CONN-0073: codex overlay env not applied"; exit 1; }
+  || rollback "CONN-0073: codex overlay env not applied"
 
 # ARAS-0058: assert the billing switch actually reached the running container.
 # It used to be set by hand and declared nowhere, so a rebuild of .env from the
 # template would drop it — and the symptom of dropping it is that everything
 # keeps working, for free. Deliberately fatal rather than a warning: a warning
 # in a deploy log is indistinguishable from the silence it is meant to replace.
-docker exec model-connector-model-connector-1 sh -c 'test -n "$BILLING_ENFORCED"' || {
-  echo "FAIL ARAS-0058: BILLING_ENFORCED is not set in the container env."
-  echo "  Add an explicit BILLING_ENFORCED=<true|false> line to the root-owned"
-  echo "  env file the broker installs — the schema default (false) means an"
-  echo "  absent value disables billing SILENTLY, which is the exact failure"
-  echo "  this check exists to make loud."
-  exit 1
+docker exec "${CONTAINER}" sh -c 'test -n "$BILLING_ENFORCED"' || {
+  echo "FAIL ARAS-0058: BILLING_ENFORCED is not set in the container env." >&2
+  echo "  Add an explicit BILLING_ENFORCED=<true|false> line to the root-owned" >&2
+  echo "  env file the broker installs — the schema default (false) means an" >&2
+  echo "  absent value disables billing SILENTLY, which is the exact failure" >&2
+  echo "  this check exists to make loud." >&2
+  rollback "ARAS-0058: BILLING_ENFORCED missing"
 }
-echo "ARAS-0058: BILLING_ENFORCED=$(docker exec model-connector-model-connector-1 printenv BILLING_ENFORCED)"
+echo "ARAS-0058: BILLING_ENFORCED=$(docker exec "${CONTAINER}" printenv BILLING_ENFORCED)"
 
 # The embedding endpoint is declared above; assert it reached the running
 # container. Presence only: the check never prints the value.
-docker exec model-connector-model-connector-1 sh -c 'test -n "$EMBEDDING_API_URL"' || {
-  echo "FAIL: EMBEDDING_API_URL is not set in the container env." >&2
-  exit 1
-}
+docker exec "${CONTAINER}" sh -c 'test -n "$EMBEDDING_API_URL"' || \
+  rollback "EMBEDDING_API_URL is not set in the container env."
 echo "EMBEDDING_API_URL: present in container env"
+
+IMAGE_DIGEST="$(docker inspect --format '{{.Image}}' "${CONTAINER}" 2>/dev/null || true)"
+DEPLOY_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "DEPLOY_VERIFIED_READY sha=${MC_BUILD_SHA:-(unknown)} digest=${IMAGE_DIGEST:-(unknown)} timestamp=${DEPLOY_UTC}"
 
 echo "Deploy successful: $("${COMPOSE[@]}" ps --format '{{.Name}} {{.Status}}')"

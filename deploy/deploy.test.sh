@@ -17,12 +17,44 @@ if [[ "$*" == *" down"* || "$*" == *" logs"* ]]; then
   exit 99
 fi
 if [[ "$*" == *" build"* && "${FAIL_BUILD:-0}" == 1 ]]; then exit 17; fi
+if [[ "$1" == "inspect" ]]; then
+  case "$*" in
+    *"{{.Image}}"*)
+      if [[ "${POST_UP:-0}" == 1 ]]; then
+        echo 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      else
+        echo 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+      fi
+      ;;
+    *"{{.Config.Image}}"*)
+      echo 'model-connector-model-connector'
+      ;;
+    *"Health.Status"*)
+      echo "${MOCK_HEALTH_STATUS:-healthy}"
+      ;;
+  esac
+  exit 0
+fi
+if [[ "$*" == *"up -d --no-build"* ]]; then
+  export POST_UP=1
+  exit 0
+fi
 if [[ "$*" == *'printenv BILLING_ENFORCED'* ]]; then echo true; fi
 if [[ "$*" == *'test -n "$EMBEDDING_API_URL"'* && "${FAIL_EMBED_ENV:-0}" == 1 ]]; then exit 23; fi
 MOCK
 cat >"$fixture/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
-[[ "${FAIL_HEALTH:-0}" != 1 ]]
+set -euo pipefail
+if [[ "${FAIL_HEALTH:-0}" == 1 ]]; then exit 22; fi
+url="${*: -1}"
+if [[ "$url" == *"/health/ready" ]]; then
+  db="${MOCK_READY_DB:-ok}"
+  req="${MOCK_READY_REQ:-ok}"
+  printf '{"status":"ok","checks":{"database":"%s","requiredProviders":"%s"}}\n' "$db" "$req"
+elif [[ "$url" == *"/health" ]]; then
+  sha="${MOCK_HEALTH_SHA:-0000000000000000000000000000000000000001}"
+  printf '{"status":"ok","build":{"sha":"%s","source":"MC_BUILD_SHA"}}\n' "$sha"
+fi
 MOCK
 cat >"$fixture/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
@@ -35,26 +67,43 @@ MOCK
 chmod 0755 "$fixture/bin/"*
 export PATH="$fixture/bin:$PATH"
 export COMMANDS="$fixture/commands"
+export DEPLOY_POLL_ATTEMPTS=2
+export DEPLOY_POLL_INTERVAL=0
 : >"$COMMANDS"
 if FAIL_BUILD=1 bash "$fixture/repo/deploy/deploy.sh" >"$fixture/fail-output" 2>&1; then
   echo 'FAIL build failure accepted' >&2; exit 1
 fi
-if rg -q ' up | down|exec ' "$COMMANDS"; then
+if rg -q ' up | down|exec |tag ' "$COMMANDS"; then
   echo 'FAIL failed build changed runtime' >&2; exit 1
 fi
 : >"$COMMANDS"
 bash "$fixture/repo/deploy/deploy.sh" >"$fixture/pass-output" 2>&1
 mapfile -t commands <"$COMMANDS"
 [[ "${commands[0]}" == 'compose -f docker-compose.yml -f docker-compose.codex.yml build' ]]
-[[ "${commands[1]}" == 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build' ]]
+rg -qxF 'tag sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa model-connector-model-connector:previous' "$COMMANDS"
+rg -qxF 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build' "$COMMANDS"
+! rg -q 'prisma migrate deploy' "$COMMANDS"
 ! rg -q ' down| logs' "$COMMANDS"
+rg -q '^DEPLOY_VERIFIED_READY sha=0000000000000000000000000000000000000001 digest=sha256:[0-9a-f]{64} timestamp=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$fixture/pass-output"
 : >"$COMMANDS"
 if FAIL_HEALTH=1 bash "$fixture/repo/deploy/deploy.sh" >"$fixture/health-output" 2>&1; then
   echo 'FAIL health failure accepted' >&2; exit 1
 fi
+rg -qxF 'tag model-connector-model-connector:previous model-connector-model-connector' "$COMMANDS"
+[[ "$(grep -cxF 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build' "$COMMANDS")" == 2 ]]
 ! rg -q ' logs' "$COMMANDS"
-! rg -q 'fixture-secret-never-log' "$fixture/fail-output" "$fixture/pass-output" "$fixture/health-output"
-echo 'PASS deploy build-first, failed-build preserves runtime, health failure no logs'
+: >"$COMMANDS"
+if MOCK_HEALTH_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef bash "$fixture/repo/deploy/deploy.sh" >"$fixture/sha-output" 2>&1; then
+  echo 'FAIL mismatched build.sha accepted' >&2; exit 1
+fi
+rg -qxF 'tag model-connector-model-connector:previous model-connector-model-connector' "$COMMANDS"
+: >"$COMMANDS"
+if MOCK_READY_REQ=error bash "$fixture/repo/deploy/deploy.sh" >"$fixture/ready-output" 2>&1; then
+  echo 'FAIL failed requiredProviders accepted' >&2; exit 1
+fi
+rg -qxF 'tag model-connector-model-connector:previous model-connector-model-connector' "$COMMANDS"
+! rg -q 'fixture-secret-never-log' "$fixture/fail-output" "$fixture/pass-output" "$fixture/health-output" "$fixture/sha-output" "$fixture/ready-output"
+echo 'PASS deploy build-first, :previous rollback, readiness+sha gate, DEPLOY_VERIFIED_READY, no logs'
 
 # EMBEDDING_API_URL declaration: only an absent or blank key is filled, an operator value is kept.
 declared='EMBEDDING_API_URL=http://100.90.7.20:8300'
