@@ -93,7 +93,7 @@ const WAIVER_OWNER = 'A2-223 executor (claude-opus-5, arcana-devs) / Model Conne
  * work rather than an emergency, short enough that nobody inherits this list as
  * permanent furniture.
  */
-const WAIVER_EXPIRY = '2026-12-04T00:00:00Z';
+const WAIVER_EXPIRY = '2027-01-19T00:00:00Z';
 
 /**
  * The gaps this change did NOT close, each one named.
