@@ -68,6 +68,10 @@ const executeRequestBaseShape = {
   output_format: z.enum(['json', 'yaml', 'toml', 'python', 'auto']).optional(),
   schema: z.record(z.string(), z.unknown()).optional(),
   firstDispatchMeasurement: firstDispatchMeasurementSchema.optional(),
+  // C310 — per-request retry budget override (0..5) and opt-in Gateway single-attempt lane.
+  // Default-OFF: omitting both preserves legacy retry and settlement behavior.
+  maxRetries: z.number().int().min(0).max(5).optional(),
+  gatewaySingleAttempt: z.boolean().optional(),
 } as const;
 
 const schemaSizeRefine = (

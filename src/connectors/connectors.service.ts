@@ -6,6 +6,7 @@ import {
   OnModuleDestroy,
   OnModuleInit,
   NotFoundException,
+  ServiceUnavailableException,
   Logger,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
@@ -116,7 +117,57 @@ export type ServiceExecuteRequest = ConnectorRequest & {
    * in this field must still reach the provider identically.
    */
   idempotencyKey?: string;
+  /**
+   * C310 — opt-in dedicated Gateway single-attempt and durable-settlement lane.
+   * Default-OFF (`false` / `undefined`): preserves legacy retry and settlement
+   * behavior for ordinary callers.
+   */
+  gatewaySingleAttempt?: boolean;
 };
+
+/**
+ * C310 — thrown on the Gateway durable-settlement lane when SQL persistence or
+ * settlement fails after a provider dispatch. No successful terminal response
+ * is released without durable accounting, and the intent is NOT released into
+ * a fresh-dispatch-eligible state so a same-key repeat cannot trigger a second
+ * physical provider send.
+ */
+export class GatewaySettlementUncertainError extends ServiceUnavailableException {
+  readonly code = 'SETTLEMENT_UNCERTAIN' as const;
+  readonly intentId: string | null;
+  readonly intentKey: string | null;
+  readonly connector: string;
+  readonly model: string;
+
+  constructor(params: {
+    intentId: string | null;
+    intentKey: string | null;
+    connector: string;
+    model: string;
+    cause?: unknown;
+  }) {
+    super(
+      {
+        error: 'SETTLEMENT_UNCERTAIN',
+        code: 'SETTLEMENT_UNCERTAIN',
+        message:
+          `Provider dispatch completed for ${params.connector}/${params.model}, but durable ` +
+          'settlement failed or its commit status is uncertain. Do not reissue under a new ' +
+          'Idempotency-Key; reconcile the original intent.',
+        intentId: params.intentId,
+        intentKey: params.intentKey,
+        connector: params.connector,
+        model: params.model,
+      },
+      { cause: params.cause },
+    );
+    this.name = 'GatewaySettlementUncertainError';
+    this.intentId = params.intentId;
+    this.intentKey = params.intentKey;
+    this.connector = params.connector;
+    this.model = params.model;
+  }
+}
 
 export const RETRYABLE_ERRORS = new Set([
   'json_parse_error',
@@ -1179,11 +1230,22 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    // C310 — dedicated Gateway single-attempt & durable-settlement lane (opt-in, default-OFF).
+    const gatewaySingleAttempt =
+      request.gatewaySingleAttempt === true ||
+      process.env.MC_GATEWAY_SINGLE_ATTEMPT_LANE === 'true';
+    const gatewayDurableSettlement =
+      gatewaySingleAttempt || process.env.MC_GATEWAY_DURABLE_SETTLEMENT === 'true';
+
     // CONN-0243 — a per-request `maxRetries` (e.g. 0 from the failover gateway) overrides
     // the service-level CONNECTOR_MAX_RETRIES so the outer free-first chain owns retry/advance
     // and the inner loop does not compound exponential backoff on every failover hop.
+    // C310 — when the dedicated Gateway single-attempt lane is active, enforce a server-owned
+    // clamp of 0 retries regardless of omitted or conflicting caller retry fields.
     let maxRetries: number;
-    if (typeof request.maxRetries === 'number') {
+    if (gatewaySingleAttempt) {
+      maxRetries = 0;
+    } else if (typeof request.maxRetries === 'number') {
       maxRetries = Math.max(0, request.maxRetries);
     } else {
       try {
@@ -1198,7 +1260,12 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
     // provider payload. Two requests differing only in this field have to be
     // byte-identical on the wire, or the connector-level caches and the
     // fingerprint above would disagree about what "the same request" means.
-    const { firstDispatchMeasurement, idempotencyKey: _intentKey, ...providerRequest } = request;
+    const {
+      firstDispatchMeasurement,
+      idempotencyKey: _intentKey,
+      gatewaySingleAttempt: _gatewaySingleAttempt,
+      ...providerRequest
+    } = request;
     const validatedMeasurement =
       firstDispatchMeasurement === undefined
         ? undefined
@@ -1277,7 +1344,11 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
       for (let attempt = 1; attempt <= attemptsForRequest; attempt++) {
         let response: ConnectorResponse;
         if (guardActive) {
-          const outcome = await this.outputGuardMiddleware.wrapExecute(connector, providerRequest);
+          const outcome = gatewaySingleAttempt
+            ? await this.outputGuardMiddleware.wrapExecute(connector, providerRequest, {
+                maxRetriesOverride: 0,
+              })
+            : await this.outputGuardMiddleware.wrapExecute(connector, providerRequest);
           response = redactProviderSecrets(outcome.response);
           if (outcome.report) {
             report = redactProviderSecrets(outcome.report);
@@ -1532,6 +1603,7 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
       metered.source,
       !retryGranted,
       providerKeyOverride,
+      gatewayDurableSettlement,
     );
 
     return answered;
@@ -1839,6 +1911,10 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
     // the same transaction instead of completed, so the repeat dispatches.
     replayable = true,
     credential: ProviderKeyOverride | null = null,
+    // C310 — appended last. When true, SQL settlement failure after provider
+    // dispatch must NOT release the intent into a fresh-dispatch-eligible state
+    // and must NOT return a successful terminal response.
+    gatewayDurableSettlement = false,
   ): Promise<void> {
     const digest = BaseCliConnector.promptDigest(request.prompt);
     const reason = ConnectorsService.settleReason(costSource);
@@ -1863,18 +1939,6 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
     const tierActual = response.processingTier
       ? actualTierFromResponse(response.processingTier)
       : tierRequested;
-
-    // #6664 — same log record as the served model (structured fields).
-    this.logger.log({
-      msg: 'request_settled',
-      connector: response.connector,
-      model: response.model,
-      tier_requested: tierRequested,
-      tier_actual: tierActual,
-      status: response.status,
-      cost_usd: response.usage.costUsd,
-      // Redacted: no prompt, no api key material.
-    });
 
     if (tierActual !== 'standard') {
       this.logger.warn({
@@ -2002,6 +2066,19 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
           reason,
         });
       });
+
+      // #6664 / C310 — emitted only after the SQL transaction has committed so
+      // `request_settled` never logs ahead of a failed or uncertain settlement.
+      this.logger.log({
+        msg: 'request_settled',
+        connector: response.connector,
+        model: response.model,
+        tier_requested: tierRequested,
+        tier_actual: tierActual,
+        status: response.status,
+        cost_usd: response.usage.costUsd,
+        // Redacted: no prompt, no api key material.
+      });
     } catch (err) {
       this.logger.error(
         `ARAS-0058 billing: FAILED TO PERSIST AND SETTLE a completed request for api key ` +
@@ -2010,6 +2087,19 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
           (err instanceof Error ? err.message : String(err)) +
           ' — the provider was paid and this spend is NOT recorded. Alert on this line.',
       );
+      if (gatewayDurableSettlement) {
+        // C310 — Gateway durable-settlement lane: do NOT release the intent into
+        // a fresh-dispatch-eligible state (preserves the held/completed fence so
+        // a same-key repeat cannot trigger a second physical provider send) and
+        // do NOT release a successful terminal response without durable accounting.
+        throw new GatewaySettlementUncertainError({
+          intentId: intent?.id ?? null,
+          intentKey: intent?.intentKey ?? null,
+          connector: response.connector,
+          model: response.model,
+          cause: err,
+        });
+      }
       // The reservation outlives the failed transaction. Give it back rather
       // than leaving the customer's money frozen for a database problem that
       // was not their doing; the spend is unrecorded either way, and holding

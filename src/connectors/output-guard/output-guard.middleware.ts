@@ -66,6 +66,7 @@ export class OutputGuardMiddleware {
   async wrapExecute(
     connector: IConnector,
     request: ConnectorRequest & Partial<Pick<ExecuteRequestDto, 'output_format' | 'schema'>>,
+    options?: { maxRetriesOverride?: number },
   ): Promise<GuardedExecuteOutcome> {
     const cfg = this.cfg();
     const outputFormat = request.output_format;
@@ -99,7 +100,7 @@ export class OutputGuardMiddleware {
     const injector = pickInjector(capabilities);
     let modifiedRequest = injector.inject(stripGuardFields(request), schema);
 
-    const maxRetries = Math.max(0, cfg.maxRetries);
+    const maxRetries = Math.max(0, options?.maxRetriesOverride ?? cfg.maxRetries);
     const totalAttempts = maxRetries + 1;
 
     let lastResponse: ConnectorResponse | undefined;
