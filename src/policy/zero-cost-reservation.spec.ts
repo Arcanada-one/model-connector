@@ -5,6 +5,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import {
   ZeroCostReservationService,
   ZERO_COST_RESERVATION_ENV_VAR,
+  MAX_RESERVATION_TTL_MS,
   RESERVE_LUA,
   RECONCILE_LUA,
   CIRCUIT_TRANSITION_LUA,
@@ -102,14 +103,31 @@ class InMemoryReservationRedis implements ReservationStoreClient {
 
       const circuitState = this.hget(circuitKey, 'state') ?? 'CLOSED';
       const circuitEpoch = Number(this.hget(circuitKey, 'epoch') ?? '0');
-      const halfOpenProbe = this.hget(circuitKey, 'half_open_probe_id') ?? '';
+      const cooldownUntilMs = Number(this.hget(circuitKey, 'cooldown_until_ms') ?? '0');
+      let halfOpenProbe = this.hget(circuitKey, 'half_open_probe_id') ?? '';
+      const halfOpenProbeExpiresAtMs = Number(
+        this.hget(circuitKey, 'half_open_probe_expires_at_ms') ?? '0',
+      );
 
       if (circuitState === 'OPEN') {
-        return ['DENY', 'CIRCUIT_OPEN', String(circuitEpoch), String(nowMs)];
+        return [
+          'DENY',
+          'CIRCUIT_OPEN',
+          String(circuitEpoch),
+          String(nowMs),
+          String(cooldownUntilMs),
+        ];
       }
       if (circuitState === 'HALF_OPEN') {
         if (expectedEpochRaw !== '' && Number(expectedEpochRaw) !== circuitEpoch) {
           return ['DENY', 'CIRCUIT_EPOCH_MISMATCH', String(circuitEpoch), String(nowMs)];
+        }
+        if (halfOpenProbe !== '' && nowMs >= halfOpenProbeExpiresAtMs) {
+          this.hset(circuitKey, {
+            half_open_probe_id: '',
+            half_open_probe_expires_at_ms: '0',
+          });
+          halfOpenProbe = '';
         }
         if (halfOpenProbe !== '') {
           return ['DENY', 'CIRCUIT_HALF_OPEN_BUSY', String(circuitEpoch), String(nowMs)];
@@ -160,7 +178,11 @@ class InMemoryReservationRedis implements ReservationStoreClient {
       this.pexpire(quotaKey, 172_800_000);
 
       if (circuitState === 'HALF_OPEN') {
-        this.hset(circuitKey, { half_open_probe_id: reservationId });
+        const probeExpiresAt = nowMs + reservationTtlMs;
+        this.hset(circuitKey, {
+          half_open_probe_id: reservationId,
+          half_open_probe_expires_at_ms: String(probeExpiresAt),
+        });
       }
 
       this.hset(reservationKey, {
@@ -215,7 +237,10 @@ class InMemoryReservationRedis implements ReservationStoreClient {
 
       const activeProbe = this.hget(circuitKey, 'half_open_probe_id') ?? '';
       if (activeProbe === reservationId) {
-        this.hset(circuitKey, { half_open_probe_id: '' });
+        this.hset(circuitKey, {
+          half_open_probe_id: '',
+          half_open_probe_expires_at_ms: '0',
+        });
       }
 
       this.hset(reservationKey, {
@@ -234,12 +259,30 @@ class InMemoryReservationRedis implements ReservationStoreClient {
       const targetState = argv[1];
       const cooldownMs = Number(argv[2]) || 0;
       const reason = argv[3] ?? '';
+      const forceFlag = argv[4] === '1';
 
       const currentEpoch = Number(this.hget(circuitKey, 'epoch') ?? '0');
       const currentState = this.hget(circuitKey, 'state') ?? 'CLOSED';
+      const currentCooldownUntil = Number(this.hget(circuitKey, 'cooldown_until_ms') ?? '0');
 
       if (expectedEpoch !== currentEpoch) {
         return ['REJECTED', 'STALE_EPOCH', String(currentEpoch), currentState, String(nowMs)];
+      }
+
+      if (
+        currentState === 'OPEN' &&
+        targetState === 'HALF_OPEN' &&
+        !forceFlag &&
+        nowMs < currentCooldownUntil
+      ) {
+        return [
+          'REJECTED',
+          'COOLDOWN_ACTIVE',
+          String(currentEpoch),
+          currentState,
+          String(nowMs),
+          String(currentCooldownUntil),
+        ];
       }
 
       const nextEpoch = currentEpoch + 1;
@@ -252,9 +295,17 @@ class InMemoryReservationRedis implements ReservationStoreClient {
         cooldown_until_ms: String(cooldownUntil),
         reason,
         half_open_probe_id: '',
+        half_open_probe_expires_at_ms: '0',
       });
 
-      return ['OK', targetState, String(nextEpoch), currentState, String(nowMs)];
+      return [
+        'OK',
+        targetState,
+        String(nextEpoch),
+        currentState,
+        String(nowMs),
+        String(cooldownUntil),
+      ];
     }
 
     throw new Error('Unknown Lua script');
@@ -544,7 +595,7 @@ describe('ZeroCostReservationService (C287 Control B + C292 + C293)', () => {
       expect(stale.epoch).toBe(1);
       expect(stale.state).toBe('OPEN');
 
-      // Reserve while OPEN is refused with CIRCUIT_OPEN
+      // Reserve while OPEN is refused with CIRCUIT_OPEN and includes cooldown_until_ms
       const blocked = await service.reserve(
         baseReserveRequest({ physical_attempt_id: 'att-while-open' }),
         { env: ENABLED_ENV },
@@ -552,8 +603,10 @@ describe('ZeroCostReservationService (C287 Control B + C292 + C293)', () => {
       expect(blocked.reserved).toBe(false);
       expect(blocked.code).toBe('CIRCUIT_OPEN');
       expect(blocked.circuit_epoch).toBe(1);
+      expect(blocked.cooldown_until_ms).toBe(1_700_000_030_000);
 
-      // Transition OPEN (epoch 1) -> HALF_OPEN (epoch 2)
+      // Advance Redis clock past cooldown_ms (30_000) before OPEN (epoch 1) -> HALF_OPEN (epoch 2)
+      redis.advanceTimeMs(30_000);
       const halfOpen = await service.transitionCircuit(
         { ...BASE_SCOPE, expected_epoch: 1, target_state: 'HALF_OPEN', reason: 'cooldown-elapsed' },
         { env: ENABLED_ENV },
@@ -726,6 +779,226 @@ describe('ZeroCostReservationService (C287 Control B + C292 + C293)', () => {
         route_intent_key: 'route:gemini-free:primary',
         physical_attempt_id: 'logical-req-42:attempt-2',
       });
+    });
+  });
+
+  describe('C301 Control B fixes', () => {
+    it('(a) auto-clears orphaned HALF_OPEN probe once half_open_probe_expires_at_ms elapses', async () => {
+      // Transition CLOSED (0) -> HALF_OPEN (1)
+      const halfOpen = await service.transitionCircuit(
+        { ...BASE_SCOPE, expected_epoch: 0, target_state: 'HALF_OPEN', reason: 'probe-start' },
+        { env: ENABLED_ENV },
+      );
+      expect(halfOpen.transitioned).toBe(true);
+      expect(halfOpen.epoch).toBe(1);
+
+      // First probe reserves with 5_000ms TTL and crashes before reconcile()
+      const probe1 = await service.reserve(
+        baseReserveRequest({
+          physical_attempt_id: 'orphan-probe-1',
+          expected_circuit_epoch: 1,
+          reservation_ttl_ms: 5_000,
+          rpm_limit: 5,
+          tpm_limit: 10_000,
+        }),
+        { env: ENABLED_ENV },
+      );
+      expect(probe1.reserved).toBe(true);
+
+      // Verify half_open_probe_expires_at_ms stored on circuitKey
+      const keys = buildReservationKeys(BASE_SCOPE, probe1.reservation_id!)!;
+      expect(redis.getHash(keys.circuitKey)).toMatchObject({
+        half_open_probe_id: probe1.reservation_id,
+        half_open_probe_expires_at_ms: String(1_700_000_000_000 + 5_000),
+      });
+
+      // Before expiry (4_999ms): second probe is still refused with CIRCUIT_HALF_OPEN_BUSY
+      redis.advanceTimeMs(4_999);
+      const stillBusy = await service.reserve(
+        baseReserveRequest({
+          physical_attempt_id: 'orphan-probe-2-early',
+          expected_circuit_epoch: 1,
+          reservation_ttl_ms: 5_000,
+          rpm_limit: 5,
+          tpm_limit: 10_000,
+        }),
+        { env: ENABLED_ENV },
+      );
+      expect(stillBusy.reserved).toBe(false);
+      expect(stillBusy.code).toBe('CIRCUIT_HALF_OPEN_BUSY');
+
+      // At expiry (+1ms -> now_ms == half_open_probe_expires_at_ms): stale probe auto-clears and new probe succeeds
+      redis.advanceTimeMs(1);
+      const recoveredProbe = await service.reserve(
+        baseReserveRequest({
+          physical_attempt_id: 'orphan-probe-2-recovered',
+          expected_circuit_epoch: 1,
+          reservation_ttl_ms: 5_000,
+          rpm_limit: 5,
+          tpm_limit: 10_000,
+        }),
+        { env: ENABLED_ENV },
+      );
+      expect(recoveredProbe.reserved).toBe(true);
+      expect(recoveredProbe.reservation_id).toBe('res:orphan-probe-2-recovered');
+      expect(redis.getHash(keys.circuitKey)).toMatchObject({
+        half_open_probe_id: 'res:orphan-probe-2-recovered',
+        half_open_probe_expires_at_ms: String(1_700_000_005_000 + 5_000),
+      });
+    });
+
+    it('(b) rejects premature OPEN -> HALF_OPEN with COOLDOWN_ACTIVE unless force: true, and exposes cooldown_until_ms on CIRCUIT_OPEN', async () => {
+      const opened = await service.transitionCircuit(
+        {
+          ...BASE_SCOPE,
+          expected_epoch: 0,
+          target_state: 'OPEN',
+          cooldown_ms: 60_000,
+          reason: 'upstream-429',
+        },
+        { env: ENABLED_ENV },
+      );
+      expect(opened.transitioned).toBe(true);
+      expect(opened.epoch).toBe(1);
+      expect(opened.cooldown_until_ms).toBe(1_700_000_060_000);
+
+      // Reserve while OPEN includes cooldown_until_ms
+      const denied = await service.reserve(
+        baseReserveRequest({ physical_attempt_id: 'att-cooldown-check' }),
+        { env: ENABLED_ENV },
+      );
+      expect(denied.reserved).toBe(false);
+      expect(denied.code).toBe('CIRCUIT_OPEN');
+      expect(denied.cooldown_until_ms).toBe(1_700_000_060_000);
+
+      // Premature OPEN -> HALF_OPEN at +20_000ms (< 60_000ms) is rejected with COOLDOWN_ACTIVE
+      redis.advanceTimeMs(20_000);
+      const premature = await service.transitionCircuit(
+        {
+          ...BASE_SCOPE,
+          expected_epoch: 1,
+          target_state: 'HALF_OPEN',
+          reason: 'too-early',
+        },
+        { env: ENABLED_ENV },
+      );
+      expect(premature.transitioned).toBe(false);
+      expect(premature.code).toBe('COOLDOWN_ACTIVE');
+      expect(premature.epoch).toBe(1);
+      expect(premature.state).toBe('OPEN');
+      expect(premature.cooldown_until_ms).toBe(1_700_000_060_000);
+
+      // Explicit force: true overrides cooldown_until_ms
+      const forced = await service.transitionCircuit(
+        {
+          ...BASE_SCOPE,
+          expected_epoch: 1,
+          target_state: 'HALF_OPEN',
+          reason: 'operator-override',
+          force: true,
+        },
+        { env: ENABLED_ENV },
+      );
+      expect(forced.transitioned).toBe(true);
+      expect(forced.code).toBe('TRANSITIONED');
+      expect(forced.state).toBe('HALF_OPEN');
+      expect(forced.epoch).toBe(2);
+    });
+
+    it('(c) enforces MAX_RESERVATION_TTL_MS (3_600_000) cap and Number.isSafeInteger on all numeric inputs', async () => {
+      // TTL > 1 hour refused without touching Redis
+      const ttlTooLarge = await service.reserve(
+        baseReserveRequest({
+          physical_attempt_id: 'att-ttl-huge',
+          reservation_ttl_ms: MAX_RESERVATION_TTL_MS + 1,
+        }),
+        { env: ENABLED_ENV },
+      );
+      expect(ttlTooLarge.reserved).toBe(false);
+      expect(ttlTooLarge.code).toBe('INVALID_REQUEST');
+
+      // TTL <= 0 refused
+      const ttlZero = await service.reserve(
+        baseReserveRequest({
+          physical_attempt_id: 'att-ttl-zero',
+          reservation_ttl_ms: 0,
+        }),
+        { env: ENABLED_ENV },
+      );
+      expect(ttlZero.reserved).toBe(false);
+      expect(ttlZero.code).toBe('INVALID_REQUEST');
+
+      // Non-safe-integer inputs on reserve (float, unsafe integer, NaN, Infinity)
+      const nonSafeCases: Array<Partial<ZeroCostReserveRequest>> = [
+        { estimated_tokens: 12.5 },
+        { estimated_tokens: Number.MAX_SAFE_INTEGER + 1 },
+        { rpm_limit: 2.5 },
+        { tpm_limit: Number.POSITIVE_INFINITY },
+        { rpd_limit: 10.2 },
+        { reservation_ttl_ms: 1000.5 },
+        { expected_circuit_epoch: 1.5 },
+      ];
+      for (let i = 0; i < nonSafeCases.length; i += 1) {
+        const res = await service.reserve(
+          baseReserveRequest({
+            physical_attempt_id: `att-nonsafe-${i}`,
+            ...nonSafeCases[i],
+          }),
+          { env: ENABLED_ENV },
+        );
+        expect(res.reserved).toBe(false);
+        expect(res.code).toBe('INVALID_REQUEST');
+      }
+
+      // Non-safe-integer actual_tokens on reconcile
+      const badReconcile = await service.reconcile(
+        {
+          ...BASE_SCOPE,
+          reservation_id: 'res:att-1',
+          actual_tokens: 100.5,
+        },
+        { env: ENABLED_ENV },
+      );
+      expect(badReconcile.settled).toBe(false);
+      expect(badReconcile.code).toBe('INVALID_REQUEST');
+
+      // Non-safe-integer expected_epoch and cooldown_ms on transitionCircuit
+      const badEpoch = await service.transitionCircuit(
+        {
+          ...BASE_SCOPE,
+          expected_epoch: Number.MAX_SAFE_INTEGER + 1,
+          target_state: 'OPEN',
+        },
+        { env: ENABLED_ENV },
+      );
+      expect(badEpoch.transitioned).toBe(false);
+      expect(badEpoch.code).toBe('INVALID_REQUEST');
+
+      const badCooldown = await service.transitionCircuit(
+        {
+          ...BASE_SCOPE,
+          expected_epoch: 0,
+          target_state: 'OPEN',
+          cooldown_ms: 30_000.5,
+        },
+        { env: ENABLED_ENV },
+      );
+      expect(badCooldown.transitioned).toBe(false);
+      expect(badCooldown.code).toBe('INVALID_REQUEST');
+
+      // None of the invalid inputs should have touched Redis
+      expect(redis.evalCalls).toBe(0);
+
+      // Exact boundary reservation_ttl_ms === MAX_RESERVATION_TTL_MS (3_600_000) succeeds
+      const ttlExact = await service.reserve(
+        baseReserveRequest({
+          physical_attempt_id: 'att-ttl-exact',
+          reservation_ttl_ms: MAX_RESERVATION_TTL_MS,
+        }),
+        { env: ENABLED_ENV },
+      );
+      expect(ttlExact.reserved).toBe(true);
+      expect(ttlExact.code).toBe('RESERVED');
     });
   });
 });

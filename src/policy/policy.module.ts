@@ -5,9 +5,23 @@ import { Module } from '@nestjs/common';
 import { PolicyService } from './policy.service';
 import { ZeroCostAdmissionService } from './zero-cost-admission.service';
 import { ZeroCostReservationService } from './zero-cost-reservation.service';
+import { FailureDomainRouterService } from './failure-domain-router.service';
+import { PreDeltaSseFailoverService } from './pre-delta-sse-failover.service';
 
 @Module({
-  providers: [PolicyService, ZeroCostAdmissionService, ZeroCostReservationService],
-  exports: [PolicyService, ZeroCostAdmissionService, ZeroCostReservationService],
+  providers: [
+    PolicyService,
+    ZeroCostAdmissionService,
+    ZeroCostReservationService,
+    FailureDomainRouterService,
+    PreDeltaSseFailoverService,
+  ],
+  exports: [
+    PolicyService,
+    ZeroCostAdmissionService,
+    ZeroCostReservationService,
+    FailureDomainRouterService,
+    PreDeltaSseFailoverService,
+  ],
 })
 export class PolicyModule {}

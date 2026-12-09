@@ -12,6 +12,7 @@ export const ZERO_COST_RESERVATION_ENV_VAR = 'MC_ZERO_COST_RESERVATION_ENABLED';
 export const ZERO_COST_RESERVATION_REDIS_CLIENT = Symbol('ZERO_COST_RESERVATION_REDIS_CLIENT');
 
 export const DEFAULT_RESERVATION_TTL_MS = 300_000; // 5 minutes
+export const MAX_RESERVATION_TTL_MS = 3_600_000; // 1 hour max (C301 PEXPIRE cap)
 export const DEFAULT_KEY_PREFIX = 'mc:';
 
 export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
@@ -40,6 +41,7 @@ export type ZeroCostReconcileCode =
 export type ZeroCostCircuitTransitionCode =
   | 'TRANSITIONED'
   | 'STALE_EPOCH'
+  | 'COOLDOWN_ACTIVE'
   | 'LANE_DISABLED'
   | 'INVALID_REQUEST'
   | 'RESERVATION_STORE_UNAVAILABLE';
@@ -85,6 +87,7 @@ export interface ZeroCostReserveResult {
   route_intent_key?: string;
   physical_attempt_id?: string;
   circuit_epoch?: number;
+  cooldown_until_ms?: number;
   redis_time_ms?: number;
   rpm_used?: number;
   tpm_used?: number;
@@ -113,6 +116,8 @@ export interface ZeroCostCircuitTransitionRequest extends ZeroCostScope {
   target_state: CircuitState;
   cooldown_ms?: number;
   reason?: string;
+  /** Explicit override to allow OPEN -> HALF_OPEN before cooldown_until_ms elapses. */
+  force?: boolean;
 }
 
 export interface ZeroCostCircuitTransitionResult {
@@ -122,6 +127,7 @@ export interface ZeroCostCircuitTransitionResult {
   state?: CircuitState;
   previous_state?: CircuitState;
   epoch?: number;
+  cooldown_until_ms?: number;
   redis_time_ms?: number;
 }
 
@@ -177,15 +183,21 @@ local expected_epoch_raw = ARGV[10]
 
 local circuit_state = redis.call('HGET', KEYS[1], 'state') or 'CLOSED'
 local circuit_epoch = tonumber(redis.call('HGET', KEYS[1], 'epoch') or '0')
+local cooldown_until_ms = tonumber(redis.call('HGET', KEYS[1], 'cooldown_until_ms') or '0')
 local half_open_probe = redis.call('HGET', KEYS[1], 'half_open_probe_id') or ''
+local half_open_probe_expires_at_ms = tonumber(redis.call('HGET', KEYS[1], 'half_open_probe_expires_at_ms') or '0')
 
 if circuit_state == 'OPEN' then
-  return {'DENY', 'CIRCUIT_OPEN', tostring(circuit_epoch), tostring(now_ms)}
+  return {'DENY', 'CIRCUIT_OPEN', tostring(circuit_epoch), tostring(now_ms), tostring(cooldown_until_ms)}
 end
 
 if circuit_state == 'HALF_OPEN' then
   if expected_epoch_raw ~= '' and tonumber(expected_epoch_raw) ~= circuit_epoch then
     return {'DENY', 'CIRCUIT_EPOCH_MISMATCH', tostring(circuit_epoch), tostring(now_ms)}
+  end
+  if half_open_probe ~= '' and now_ms >= half_open_probe_expires_at_ms then
+    redis.call('HSET', KEYS[1], 'half_open_probe_id', '', 'half_open_probe_expires_at_ms', '0')
+    half_open_probe = ''
   end
   if half_open_probe ~= '' then
     return {'DENY', 'CIRCUIT_HALF_OPEN_BUSY', tostring(circuit_epoch), tostring(now_ms)}
@@ -242,7 +254,11 @@ redis.call('HSET', KEYS[2],
 redis.call('PEXPIRE', KEYS[2], 172800000)
 
 if circuit_state == 'HALF_OPEN' then
-  redis.call('HSET', KEYS[1], 'half_open_probe_id', reservation_id)
+  local probe_expires_at = now_ms + reservation_ttl_ms
+  redis.call('HSET', KEYS[1],
+    'half_open_probe_id', reservation_id,
+    'half_open_probe_expires_at_ms', tostring(probe_expires_at)
+  )
 end
 
 redis.call('HSET', KEYS[3],
@@ -311,7 +327,10 @@ end
 
 local active_probe = redis.call('HGET', KEYS[1], 'half_open_probe_id') or ''
 if active_probe == reservation_id then
-  redis.call('HSET', KEYS[1], 'half_open_probe_id', '')
+  redis.call('HSET', KEYS[1],
+    'half_open_probe_id', '',
+    'half_open_probe_expires_at_ms', '0'
+  )
 end
 
 redis.call('HSET', KEYS[3],
@@ -336,6 +355,7 @@ return {'SETTLED', tostring(delta), tostring(actual_tokens), tostring(now_ms)}
  * ARGV[2] = target_state ('CLOSED' | 'OPEN' | 'HALF_OPEN')
  * ARGV[3] = cooldown_ms
  * ARGV[4] = reason
+ * ARGV[5] = force ('1' | '0')
  */
 export const CIRCUIT_TRANSITION_LUA = `
 local t = redis.call('TIME')
@@ -345,12 +365,18 @@ local expected_epoch = tonumber(ARGV[1])
 local target_state = ARGV[2]
 local cooldown_ms = tonumber(ARGV[3]) or 0
 local reason = ARGV[4] or ''
+local force_flag = ARGV[5] == '1'
 
 local current_epoch = tonumber(redis.call('HGET', KEYS[1], 'epoch') or '0')
 local current_state = redis.call('HGET', KEYS[1], 'state') or 'CLOSED'
+local current_cooldown_until = tonumber(redis.call('HGET', KEYS[1], 'cooldown_until_ms') or '0')
 
 if expected_epoch ~= current_epoch then
   return {'REJECTED', 'STALE_EPOCH', tostring(current_epoch), current_state, tostring(now_ms)}
+end
+
+if current_state == 'OPEN' and target_state == 'HALF_OPEN' and not force_flag and now_ms < current_cooldown_until then
+  return {'REJECTED', 'COOLDOWN_ACTIVE', tostring(current_epoch), current_state, tostring(now_ms), tostring(current_cooldown_until)}
 end
 
 local next_epoch = current_epoch + 1
@@ -365,10 +391,11 @@ redis.call('HSET', KEYS[1],
   'updated_at_ms', tostring(now_ms),
   'cooldown_until_ms', tostring(cooldown_until),
   'reason', reason,
-  'half_open_probe_id', ''
+  'half_open_probe_id', '',
+  'half_open_probe_expires_at_ms', '0'
 )
 
-return {'OK', target_state, tostring(next_epoch), current_state, tostring(now_ms)}
+return {'OK', target_state, tostring(next_epoch), current_state, tostring(now_ms), tostring(cooldown_until)}
 `.trim();
 
 const VALID_CIRCUIT_STATES: ReadonlySet<CircuitState> = new Set(['CLOSED', 'OPEN', 'HALF_OPEN']);
@@ -466,18 +493,50 @@ export class ZeroCostReservationService {
       !routeIntentKey ||
       !physicalAttemptId ||
       !reservationId ||
-      !Number.isFinite(request.estimated_tokens) ||
+      !Number.isSafeInteger(request.estimated_tokens) ||
       request.estimated_tokens < 0 ||
-      !Number.isFinite(request.rpm_limit) ||
+      !Number.isSafeInteger(request.rpm_limit) ||
       request.rpm_limit <= 0 ||
-      !Number.isFinite(request.tpm_limit) ||
+      !Number.isSafeInteger(request.tpm_limit) ||
       request.tpm_limit <= 0
     ) {
       return {
         reserved: false,
         code: 'INVALID_REQUEST',
         reason:
-          'Invalid reservation request: provider, account_id, logical_request_id, route_intent_key, physical_attempt_id, and positive quota limits are required.',
+          'Invalid reservation request: provider, account_id, logical_request_id, route_intent_key, physical_attempt_id, and safe-integer positive quota limits are required.',
+      };
+    }
+
+    if (request.rpd_limit !== undefined && !Number.isSafeInteger(request.rpd_limit)) {
+      return {
+        reserved: false,
+        code: 'INVALID_REQUEST',
+        reason: 'Invalid rpd_limit: must be a safe integer.',
+      };
+    }
+
+    if (
+      request.reservation_ttl_ms !== undefined &&
+      (!Number.isSafeInteger(request.reservation_ttl_ms) ||
+        request.reservation_ttl_ms <= 0 ||
+        request.reservation_ttl_ms > MAX_RESERVATION_TTL_MS)
+    ) {
+      return {
+        reserved: false,
+        code: 'INVALID_REQUEST',
+        reason: `Invalid reservation_ttl_ms: must be a positive safe integer <= ${MAX_RESERVATION_TTL_MS}.`,
+      };
+    }
+
+    if (
+      request.expected_circuit_epoch !== undefined &&
+      (!Number.isSafeInteger(request.expected_circuit_epoch) || request.expected_circuit_epoch < 0)
+    ) {
+      return {
+        reserved: false,
+        code: 'INVALID_REQUEST',
+        reason: 'Invalid expected_circuit_epoch: must be a non-negative safe integer.',
       };
     }
 
@@ -500,20 +559,13 @@ export class ZeroCostReservationService {
     }
 
     const rpdLimit =
-      request.rpd_limit !== undefined && Number.isFinite(request.rpd_limit) && request.rpd_limit > 0
-        ? Math.floor(request.rpd_limit)
-        : 0;
+      request.rpd_limit !== undefined && request.rpd_limit > 0 ? request.rpd_limit : 0;
     const ttlMs =
-      request.reservation_ttl_ms !== undefined &&
-      Number.isFinite(request.reservation_ttl_ms) &&
-      request.reservation_ttl_ms > 0
-        ? Math.floor(request.reservation_ttl_ms)
+      request.reservation_ttl_ms !== undefined
+        ? request.reservation_ttl_ms
         : DEFAULT_RESERVATION_TTL_MS;
     const expectedEpochArg =
-      request.expected_circuit_epoch !== undefined &&
-      Number.isFinite(request.expected_circuit_epoch)
-        ? String(Math.floor(request.expected_circuit_epoch))
-        : '';
+      request.expected_circuit_epoch !== undefined ? String(request.expected_circuit_epoch) : '';
 
     let raw: unknown;
     try {
@@ -523,10 +575,10 @@ export class ZeroCostReservationService {
         keys.circuitKey,
         keys.quotaKey,
         keys.reservationKey,
-        Math.floor(request.rpm_limit),
-        Math.floor(request.tpm_limit),
+        request.rpm_limit,
+        request.tpm_limit,
         rpdLimit,
-        Math.floor(request.estimated_tokens),
+        request.estimated_tokens,
         reservationId,
         logicalRequestId,
         routeIntentKey,
@@ -592,6 +644,9 @@ export class ZeroCostReservationService {
           reason: `Reservation refused by atomic guard: ${denyCode}.`,
           circuit_epoch: Number(raw[2]),
           redis_time_ms: Number(raw[3]),
+          ...(denyCode === 'CIRCUIT_OPEN' && raw.length >= 5
+            ? { cooldown_until_ms: Number(raw[4]) }
+            : {}),
         };
       }
     }
@@ -624,13 +679,17 @@ export class ZeroCostReservationService {
       };
     }
 
-    if (!reservationId || !Number.isFinite(request.actual_tokens) || request.actual_tokens < 0) {
+    if (
+      !reservationId ||
+      !Number.isSafeInteger(request.actual_tokens) ||
+      request.actual_tokens < 0
+    ) {
       return {
         settled: false,
         already_settled: false,
         code: 'INVALID_REQUEST',
         reason:
-          'Reconcile requires a non-empty reservation_id and finite non-negative actual_tokens.',
+          'Reconcile requires a non-empty reservation_id and non-negative safe-integer actual_tokens.',
         reservation_id: reservationId,
       };
     }
@@ -665,7 +724,7 @@ export class ZeroCostReservationService {
         keys.circuitKey,
         keys.quotaKey,
         keys.reservationKey,
-        Math.floor(request.actual_tokens),
+        request.actual_tokens,
         reservationId,
       );
     } catch {
@@ -750,14 +809,26 @@ export class ZeroCostReservationService {
     }
 
     if (
-      !Number.isFinite(request.expected_epoch) ||
+      !Number.isSafeInteger(request.expected_epoch) ||
       request.expected_epoch < 0 ||
       !VALID_CIRCUIT_STATES.has(request.target_state)
     ) {
       return {
         transitioned: false,
         code: 'INVALID_REQUEST',
-        reason: 'Circuit transition requires a non-negative expected_epoch and valid target_state.',
+        reason:
+          'Circuit transition requires a non-negative safe-integer expected_epoch and valid target_state.',
+      };
+    }
+
+    if (
+      request.cooldown_ms !== undefined &&
+      (!Number.isSafeInteger(request.cooldown_ms) || request.cooldown_ms < 0)
+    ) {
+      return {
+        transitioned: false,
+        code: 'INVALID_REQUEST',
+        reason: 'Invalid cooldown_ms: must be a non-negative safe integer.',
       };
     }
 
@@ -779,13 +850,9 @@ export class ZeroCostReservationService {
       };
     }
 
-    const cooldownMs =
-      request.cooldown_ms !== undefined &&
-      Number.isFinite(request.cooldown_ms) &&
-      request.cooldown_ms > 0
-        ? Math.floor(request.cooldown_ms)
-        : 0;
+    const cooldownMs = request.cooldown_ms !== undefined ? request.cooldown_ms : 0;
     const reason = typeof request.reason === 'string' ? request.reason.trim() : '';
+    const forceArg = request.force === true ? '1' : '0';
 
     let raw: unknown;
     try {
@@ -793,10 +860,11 @@ export class ZeroCostReservationService {
         CIRCUIT_TRANSITION_LUA,
         1,
         keys.circuitKey,
-        Math.floor(request.expected_epoch),
+        request.expected_epoch,
         request.target_state,
         cooldownMs,
         reason,
+        forceArg,
       );
     } catch {
       return {
@@ -824,6 +892,7 @@ export class ZeroCostReservationService {
         epoch: Number(raw[2]),
         previous_state: String(raw[3]) as CircuitState,
         redis_time_ms: Number(raw[4]),
+        ...(raw.length >= 6 ? { cooldown_until_ms: Number(raw[5]) } : {}),
       };
     }
 
@@ -831,10 +900,22 @@ export class ZeroCostReservationService {
       return {
         transitioned: false,
         code: 'STALE_EPOCH',
-        reason: `Circuit transition rejected: expected_epoch=${Math.floor(request.expected_epoch)} does not match current epoch=${String(raw[2])}.`,
+        reason: `Circuit transition rejected: expected_epoch=${request.expected_epoch} does not match current epoch=${String(raw[2])}.`,
         epoch: Number(raw[2]),
         state: String(raw[3]) as CircuitState,
         redis_time_ms: Number(raw[4]),
+      };
+    }
+
+    if (status === 'REJECTED' && String(raw[1]) === 'COOLDOWN_ACTIVE') {
+      return {
+        transitioned: false,
+        code: 'COOLDOWN_ACTIVE',
+        reason: `Circuit transition OPEN -> HALF_OPEN rejected: cooldown active until ${String(raw[5])}.`,
+        epoch: Number(raw[2]),
+        state: String(raw[3]) as CircuitState,
+        redis_time_ms: Number(raw[4]),
+        cooldown_until_ms: Number(raw[5]),
       };
     }
 
