@@ -716,4 +716,455 @@ describe('Structured chat transport (C276 / C303 Slice A)', () => {
       ]);
     });
   });
+
+  describe('C278 / C306 usage-preserving tool_calls decoder refusal', () => {
+    const requestTools = [
+      {
+        name: 'get_weather',
+        input_schema: {
+          type: 'object',
+          properties: { city: { type: 'string' } },
+          required: ['city'],
+          additionalProperties: false,
+        },
+      },
+    ];
+
+    const baseRequest = (model: string): ConnectorRequest => ({
+      prompt: 'fallback',
+      model,
+      extra: {
+        messages: [{ role: 'user', content: 'Weather in Istanbul?' }],
+        tools: requestTools,
+      },
+    });
+
+    const c278Usage = {
+      prompt_tokens: 7,
+      completion_tokens: 3,
+      total_tokens: 10,
+    };
+
+    const adapters = [
+      {
+        label: 'DeepSeekConnector',
+        model: 'deepseek-flash',
+        create: () => new DeepSeekConnector(),
+      },
+      {
+        label: 'OpenRouterConnector',
+        model: 'openai/gpt-4o-mini',
+        create: () => new OpenRouterConnector(),
+      },
+    ] as const;
+
+    for (const adapter of adapters) {
+      describe(adapter.label, () => {
+        it('valid_control: succeeds and preserves exact tool_calls id and arguments string', async () => {
+          const connector = adapter.create();
+          mockSupplierJson({
+            id: 'gen-valid-control',
+            model: adapter.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_a',
+                      type: 'function',
+                      function: {
+                        name: 'get_weather',
+                        arguments: '{"city":"Istanbul"}',
+                      },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: c278Usage,
+          });
+
+          const res = await connector.execute(baseRequest(adapter.model));
+
+          expect(res.status).toBe('success');
+          expect(res.error).toBeUndefined();
+          expect(res.tool_calls).toEqual([
+            {
+              id: 'call_a',
+              type: 'function',
+              function: {
+                name: 'get_weather',
+                arguments: '{"city":"Istanbul"}',
+              },
+            },
+          ]);
+          expect(res.usage.inputTokens).toBe(7);
+          expect(res.usage.outputTokens).toBe(3);
+          expect(res.usage.totalTokens).toBe(10);
+        });
+
+        it('absent_control: preserves legacy-compatible response when tool_calls is absent or empty', async () => {
+          const connector = adapter.create();
+          mockSupplierJson({
+            id: 'gen-absent-control',
+            model: adapter.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: c278Usage,
+          });
+
+          const res = await connector.execute(baseRequest(adapter.model));
+
+          expect(res.status).toBe('success');
+          expect(res.error).toBeUndefined();
+          expect(res.tool_calls).toBeUndefined();
+          expect(res.usage.inputTokens).toBe(7);
+          expect(res.usage.outputTokens).toBe(3);
+          expect(res.usage.totalTokens).toBe(10);
+
+          mockSupplierJson({
+            id: 'gen-empty-control',
+            model: adapter.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: 'No tools needed.',
+                  tool_calls: [],
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: c278Usage,
+          });
+
+          const emptyRes = await connector.execute(baseRequest(adapter.model));
+          expect(emptyRes.status).toBe('success');
+          expect(emptyRes.tool_calls).toBeUndefined();
+        });
+
+        it('malformed_entry: rejects all-or-nothing as parse_error with no partial tool_calls and retains usage', async () => {
+          const connector = adapter.create();
+          mockSupplierJson({
+            id: 'gen-malformed-entry',
+            model: adapter.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_a',
+                      type: 'function',
+                      function: {
+                        name: 'get_weather',
+                        arguments: '{"city":"Istanbul"}',
+                      },
+                    },
+                    {
+                      type: 'function',
+                      function: {
+                        name: 'get_weather',
+                        arguments: '{}',
+                      },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: c278Usage,
+          });
+
+          const res = await connector.execute(baseRequest(adapter.model));
+
+          expect(res.status).toBe('error');
+          expect(res.error?.type).toBe('parse_error');
+          expect(res.result).toBe('');
+          expect(res.tool_calls).toBeUndefined();
+          expect(res.structured).toBeUndefined();
+          expect(res.usage.inputTokens).toBe(7);
+          expect(res.usage.outputTokens).toBe(3);
+          expect(res.usage.totalTokens).toBe(10);
+        });
+
+        it('duplicate_id: rejects all-or-nothing as parse_error with no partial tool_calls and retains usage', async () => {
+          const connector = adapter.create();
+          mockSupplierJson({
+            id: 'gen-duplicate-id',
+            model: adapter.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_a',
+                      type: 'function',
+                      function: {
+                        name: 'get_weather',
+                        arguments: '{"city":"Istanbul"}',
+                      },
+                    },
+                    {
+                      id: 'call_a',
+                      type: 'function',
+                      function: {
+                        name: 'get_weather',
+                        arguments: '{"city":"Ankara"}',
+                      },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: c278Usage,
+          });
+
+          const res = await connector.execute(baseRequest(adapter.model));
+
+          expect(res.status).toBe('error');
+          expect(res.error?.type).toBe('parse_error');
+          expect(res.result).toBe('');
+          expect(res.tool_calls).toBeUndefined();
+          expect(res.structured).toBeUndefined();
+          expect(res.usage.inputTokens).toBe(7);
+          expect(res.usage.outputTokens).toBe(3);
+          expect(res.usage.totalTokens).toBe(10);
+        });
+
+        it('invalid_json_usage_preserved: rejects as parse_error (not network_error), retains 7/3/10 usage, and does not echo raw payload', async () => {
+          const connector = adapter.create();
+          mockSupplierJson({
+            id: 'gen-invalid-json',
+            model: adapter.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_a',
+                      type: 'function',
+                      function: {
+                        name: 'get_weather',
+                        arguments: '{not-json',
+                      },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: c278Usage,
+          });
+
+          const res = await connector.execute(baseRequest(adapter.model));
+
+          expect(res.status).toBe('error');
+          expect(res.error?.type).toBe('parse_error');
+          expect(res.error?.type).not.toBe('network_error');
+          expect(res.error?.message).not.toContain('{not-json');
+          expect(res.result).toBe('');
+          expect(res.tool_calls).toBeUndefined();
+          expect(res.structured).toBeUndefined();
+          expect(res.usage.inputTokens).toBe(7);
+          expect(res.usage.outputTokens).toBe(3);
+          expect(res.usage.totalTokens).toBe(10);
+          expect(res.usage.costUsd).toBe(0);
+          expect(res.usage.usageMissing).toBeUndefined();
+        });
+
+        it('nonarray_supplied: rejects supplied non-array tool_calls as parse_error and retains usage', async () => {
+          const connector = adapter.create();
+          mockSupplierJson({
+            id: 'gen-nonarray',
+            model: adapter.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: { bad: 'shape' },
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: c278Usage,
+          });
+
+          const res = await connector.execute(baseRequest(adapter.model));
+
+          expect(res.status).toBe('error');
+          expect(res.error?.type).toBe('parse_error');
+          expect(res.result).toBe('');
+          expect(res.tool_calls).toBeUndefined();
+          expect(res.structured).toBeUndefined();
+          expect(res.usage.inputTokens).toBe(7);
+          expect(res.usage.outputTokens).toBe(3);
+          expect(res.usage.totalTokens).toBe(10);
+        });
+
+        it('explicitly marks usageMissing when provider omits usage on a malformed tool_calls response', async () => {
+          const connector = adapter.create();
+          mockSupplierJson({
+            id: 'gen-usage-missing',
+            model: adapter.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_a',
+                      type: 'function',
+                      function: {
+                        name: 'get_weather',
+                        arguments: '{not-json',
+                      },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          });
+
+          const res = await connector.execute(baseRequest(adapter.model));
+
+          expect(res.status).toBe('error');
+          expect(res.error?.type).toBe('parse_error');
+          expect(res.tool_calls).toBeUndefined();
+          expect(res.usage.inputTokens).toBe(0);
+          expect(res.usage.outputTokens).toBe(0);
+          expect(res.usage.totalTokens).toBe(0);
+          expect(res.usage.costUsd).toBe(0);
+          expect(res.usage.usageMissing).toBe(true);
+        });
+      });
+    }
+
+    it('preserves DeepSeek cache metadata, providerUsage, and modelSubstituted on malformed tool_calls', async () => {
+      const connector = new DeepSeekConnector();
+      mockSupplierJson({
+        model: 'deepseek-flash',
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                {
+                  id: 'call_a',
+                  type: 'function',
+                  function: { name: 'get_weather', arguments: '{not-json' },
+                },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+        usage: {
+          prompt_tokens: 7,
+          completion_tokens: 3,
+          total_tokens: 10,
+          prompt_cache_hit_tokens: 4,
+          prompt_cache_miss_tokens: 3,
+        },
+      });
+
+      const res = await connector.execute(baseRequest('deepseek-chat'));
+
+      expect(res.status).toBe('error');
+      expect(res.error?.type).toBe('parse_error');
+      expect(res.tool_calls).toBeUndefined();
+      expect(res.structured).toBeUndefined();
+      expect(res.model).toBe('deepseek-flash');
+      expect(res.modelSubstituted).toEqual({
+        requested: 'deepseek-chat',
+        served: 'deepseek-flash',
+      });
+      expect(res.usage.inputTokens).toBe(7);
+      expect(res.usage.outputTokens).toBe(3);
+      expect(res.usage.totalTokens).toBe(10);
+      expect(res.usage.cachedInputTokens).toBe(4);
+      expect(res.usage.providerUsage).toEqual({
+        prompt_tokens: 7,
+        completion_tokens: 3,
+        total_tokens: 10,
+        prompt_cache_hit_tokens: 4,
+        prompt_cache_miss_tokens: 3,
+      });
+    });
+
+    it('preserves OpenRouter reported total_cost, cached tokens, and reasoning tokens on malformed tool_calls', async () => {
+      const connector = new OpenRouterConnector();
+      mockSupplierJson({
+        id: 'gen-or-cost-cache',
+        model: 'openai/gpt-4o-mini',
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                {
+                  id: 'call_a',
+                  type: 'function',
+                  function: { name: 'get_weather', arguments: '{not-json' },
+                },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+        usage: {
+          prompt_tokens: 7,
+          completion_tokens: 3,
+          total_tokens: 10,
+          total_cost: 0.00017,
+          prompt_tokens_details: { cached_tokens: 5 },
+          completion_tokens_details: { reasoning_tokens: 2 },
+        },
+      });
+
+      const res = await connector.execute(baseRequest('openai/gpt-4o-mini'));
+
+      expect(res.status).toBe('error');
+      expect(res.error?.type).toBe('parse_error');
+      expect(res.tool_calls).toBeUndefined();
+      expect(res.structured).toBeUndefined();
+      expect(res.usage.inputTokens).toBe(7);
+      expect(res.usage.outputTokens).toBe(3);
+      expect(res.usage.totalTokens).toBe(10);
+      expect(res.usage.costUsd).toBe(0.00017);
+      expect(res.usage.cachedInputTokens).toBe(5);
+      expect(res.usage.reasoningOutputTokens).toBe(2);
+    });
+  });
 });

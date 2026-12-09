@@ -588,29 +588,89 @@ export function encodeStructuredChatPayload(
 }
 
 /**
+ * Dedicated typed error thrown when an upstream provider supplies a malformed
+ * `tool_calls` payload. Messages are fixed and safe (never echo raw payloads).
+ */
+export class ToolCallProtocolError extends Error {
+  constructor(message = 'Malformed upstream tool_calls protocol payload') {
+    super(message);
+    this.name = 'ToolCallProtocolError';
+  }
+}
+
+/**
  * Decode OpenAI-compatible `choices[0].message.tool_calls` into normalized
- * `ConnectorToolCall[]`. Returns `undefined` when absent or empty so legacy
- * non-tool responses keep their exact shape.
+ * `ConnectorToolCall[]`.
+ *
+ * Returns `undefined` when absent (`undefined`/`null`) or empty (`[]`) so
+ * legacy non-tool responses keep their exact shape.
+ *
+ * Validates the ENTIRE supplied `tool_calls` array before returning anything:
+ * array/entry shape, `type === 'function'`, non-empty unique `id`, non-empty
+ * `function.name`, and JSON-parseable string `function.arguments` (preserving
+ * the original validated arguments string verbatim). Throws
+ * `ToolCallProtocolError` on any violation — never silently drops entries or
+ * returns a partial executable list.
  */
 export function decodeOpenAiToolCalls(rawToolCalls: unknown): ConnectorToolCall[] | undefined {
-  if (!Array.isArray(rawToolCalls) || rawToolCalls.length === 0) {
+  if (rawToolCalls === undefined || rawToolCalls === null) {
     return undefined;
   }
+  if (!Array.isArray(rawToolCalls)) {
+    throw new ToolCallProtocolError('Upstream tool_calls must be an array');
+  }
+  if (rawToolCalls.length === 0) {
+    return undefined;
+  }
+
   const decoded: ConnectorToolCall[] = [];
+  const seenIds = new Set<string>();
+
   for (const entry of rawToolCalls) {
-    if (!isPlainObject(entry) || !isNonEmptyString(entry.id)) continue;
-    if (!isPlainObject(entry.function) || !isNonEmptyString(entry.function.name)) continue;
+    if (!isPlainObject(entry)) {
+      throw new ToolCallProtocolError('Upstream tool_calls entry must be a plain object');
+    }
+    if (entry.type !== 'function') {
+      throw new ToolCallProtocolError('Upstream tool_calls entry must have type "function"');
+    }
+    if (!isNonEmptyString(entry.id)) {
+      throw new ToolCallProtocolError('Upstream tool_calls entry must have a non-empty string id');
+    }
+    const normalizedId = entry.id.trim();
+    if (seenIds.has(normalizedId)) {
+      throw new ToolCallProtocolError('Upstream tool_calls contains duplicate tool call id');
+    }
+    seenIds.add(normalizedId);
+
+    if (!isPlainObject(entry.function) || !isNonEmptyString(entry.function.name)) {
+      throw new ToolCallProtocolError(
+        'Upstream tool_calls entry must include a function object with a non-empty string name',
+      );
+    }
+
     const rawArgs = entry.function.arguments;
-    const args =
-      typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs !== undefined ? rawArgs : {});
+    if (typeof rawArgs !== 'string') {
+      throw new ToolCallProtocolError(
+        'Upstream tool_calls entry function.arguments must be a JSON string',
+      );
+    }
+    try {
+      JSON.parse(rawArgs);
+    } catch {
+      throw new ToolCallProtocolError(
+        'Upstream tool_calls entry function.arguments must be valid JSON',
+      );
+    }
+
     decoded.push({
       id: entry.id,
       type: 'function',
       function: {
         name: entry.function.name,
-        arguments: args,
+        arguments: rawArgs,
       },
     });
   }
-  return decoded.length > 0 ? decoded : undefined;
+
+  return decoded;
 }

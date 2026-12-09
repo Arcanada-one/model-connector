@@ -6,11 +6,16 @@ import {
   ConnectorCapabilities,
   ConnectorRequest,
   ConnectorResponse,
+  ConnectorToolCall,
   ProviderModelMeta,
 } from '../interfaces/connector.interface';
 import { normalizePerMTokPrice } from '../dto/catalog.dto';
 import { normalizeReasoningSubset } from '../normalize-reasoning-usage';
-import { decodeOpenAiToolCalls, encodeStructuredChatPayload } from '../structured-chat';
+import {
+  decodeOpenAiToolCalls,
+  encodeStructuredChatPayload,
+  ToolCallProtocolError,
+} from '../structured-chat';
 // CONN-1665 — per-request provider-key override (set by ConnectorsService.execute).
 import { getProviderKeyOverride } from '../../policy/provider-key.context';
 
@@ -23,7 +28,7 @@ interface OpenRouterResponse {
   model: string;
   choices: Array<{
     index: number;
-    message: { role: string; content: string | null; tool_calls?: unknown[] };
+    message: { role: string; content: string | null; tool_calls?: unknown };
     finish_reason: string;
   }>;
   usage?: {
@@ -284,23 +289,45 @@ export class OpenRouterConnector extends BaseApiConnector {
 
     // #105 — fold additive reasoning into outputTokens so the subset invariant
     // holds and catalog metering bills reasoning exactly once.
+    const usage = json.usage;
     const reasoningNorm = normalizeReasoningSubset({
-      outputTokens: json.usage?.completion_tokens ?? 0,
-      reasoningOutputTokens: json.usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
+      outputTokens: usage?.completion_tokens ?? 0,
+      reasoningOutputTokens: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
     });
-    const tool_calls = decodeOpenAiToolCalls(choice.message.tool_calls);
-    return {
-      text: choice.message.content || '',
-      ...(tool_calls !== undefined ? { tool_calls } : {}),
+    const usageAndModelMeta = {
       model: json.model || request.model || DEFAULT_MODEL,
-      inputTokens: json.usage?.prompt_tokens ?? 0,
+      inputTokens: usage?.prompt_tokens ?? 0,
       outputTokens: reasoningNorm.outputTokens,
       // CONN-0274 — `undefined` when the provider omits the block, which stays
       // distinct from a reported 0 all the way to the column. An absent block
       // therefore leaves the row exactly as it is today: this cannot regress.
-      cachedInputTokens: json.usage?.prompt_tokens_details?.cached_tokens ?? undefined,
+      cachedInputTokens: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
       reasoningOutputTokens: reasoningNorm.reasoningOutputTokens,
-      costUsd: json.usage?.total_cost ?? 0,
+      costUsd: usage?.total_cost ?? 0,
+      ...(usage != null ? { providerUsage: { ...usage } } : {}),
+      ...(usage == null ? { usageMissing: true as const } : {}),
+    };
+
+    let tool_calls: ConnectorToolCall[] | undefined;
+    try {
+      tool_calls = decodeOpenAiToolCalls(choice.message.tool_calls);
+    } catch (err) {
+      if (err instanceof ToolCallProtocolError) {
+        return {
+          text: '',
+          ...usageAndModelMeta,
+          isError: true,
+          errorType: 'parse_error',
+          errorMessage: err.message,
+        };
+      }
+      throw err;
+    }
+
+    return {
+      text: choice.message.content || '',
+      ...(tool_calls !== undefined ? { tool_calls } : {}),
+      ...usageAndModelMeta,
       isError: false,
     };
   }

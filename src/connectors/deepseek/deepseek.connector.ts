@@ -2,11 +2,16 @@ import { getProviderKeyOverride } from '../../policy/provider-key.context';
 import { BaseApiConnector, ParsedApiOutput } from '../base-api.connector';
 import { randomUUID } from 'node:crypto';
 import { deepSeekBodyOptions, parseDeepSeekOptions } from './deepseek-options';
-import { decodeOpenAiToolCalls, encodeStructuredChatPayload } from '../structured-chat';
+import {
+  decodeOpenAiToolCalls,
+  encodeStructuredChatPayload,
+  ToolCallProtocolError,
+} from '../structured-chat';
 import {
   ConnectorCapabilities,
   ConnectorRequest,
   ConnectorResponse,
+  ConnectorToolCall,
   classifyErrorAction,
   ProviderModelMeta,
 } from '../interfaces/connector.interface';
@@ -17,7 +22,7 @@ interface DeepSeekChatResponse {
     message?: {
       content?: string | null;
       reasoning_content?: string | null;
-      tool_calls?: unknown[];
+      tool_calls?: unknown;
     };
   }>;
   usage?: {
@@ -339,19 +344,7 @@ export class DeepSeekConnector extends BaseApiConnector {
             },
           }
         : {};
-    const tool_calls = decodeOpenAiToolCalls(message.tool_calls);
-    return {
-      text: message.content || '',
-      structured: {
-        ...(message.reasoning_content != null
-          ? { reasoning_content: message.reasoning_content }
-          : {}),
-        // The counts are echoed only when DeepSeek actually sent them. The previous
-        // `?? 0` filled a field the provider had left empty, which is the one thing
-        // AUP-CACHE-003 says a connector must never do.
-        ...cacheCounts,
-      },
-      ...(tool_calls !== undefined ? { tool_calls } : {}),
+    const usageAndModelMeta = {
       model: json.model || request.model || DEFAULT_MODEL,
       ...modelSubstitution(request.model, json.model),
       inputTokens: usage?.prompt_tokens ?? 0,
@@ -364,6 +357,37 @@ export class DeepSeekConnector extends BaseApiConnector {
       // The third verdict: DeepSeek returned no usage at all, so the zeros above are
       // absences and must be readable as such rather than as measured zeros.
       ...(usage == null ? { usageMissing: true as const } : {}),
+    };
+
+    let tool_calls: ConnectorToolCall[] | undefined;
+    try {
+      tool_calls = decodeOpenAiToolCalls(message.tool_calls);
+    } catch (err) {
+      if (err instanceof ToolCallProtocolError) {
+        return {
+          text: '',
+          ...usageAndModelMeta,
+          isError: true,
+          errorType: 'parse_error',
+          errorMessage: err.message,
+        };
+      }
+      throw err;
+    }
+
+    return {
+      text: message.content || '',
+      structured: {
+        ...(message.reasoning_content != null
+          ? { reasoning_content: message.reasoning_content }
+          : {}),
+        // The counts are echoed only when DeepSeek actually sent them. The previous
+        // `?? 0` filled a field the provider had left empty, which is the one thing
+        // AUP-CACHE-003 says a connector must never do.
+        ...cacheCounts,
+      },
+      ...(tool_calls !== undefined ? { tool_calls } : {}),
+      ...usageAndModelMeta,
       isError: false,
     };
   }

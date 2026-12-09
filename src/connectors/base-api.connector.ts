@@ -97,6 +97,7 @@ export interface ParsedApiOutput {
    */
   processingTier?: string;
   isError: boolean;
+  errorType?: 'parse_error';
   errorMessage?: string;
 }
 
@@ -625,13 +626,14 @@ export abstract class BaseApiConnector implements IConnector {
       };
 
       if (parsed.isError) {
-        const action = classifyErrorAction('api_error');
+        const errorType = parsed.errorType ?? 'api_error';
+        const action = classifyErrorAction(errorType);
         base.error = {
-          type: 'api_error',
+          type: errorType,
           message: redactProviderSecrets(parsed.errorMessage || 'Unknown API error'),
           ...action,
         };
-        modelCb.recordFailure('api_error');
+        modelCb.recordFailure(errorType);
       } else {
         modelCb.recordSuccess();
       }
