@@ -61,13 +61,7 @@ import {
  * must never include money nobody paid.
  */
 export type LedgerEntryType =
-  | 'charge'
-  | 'gift'
-  | 'credit'
-  | 'uncollectible'
-  | 'payment'
-  | 'refund'
-  | 'chargeback';
+  'charge' | 'gift' | 'credit' | 'uncollectible' | 'payment' | 'refund' | 'chargeback';
 
 /**
  * BILL-0008 — the two ways a credit can be taken back.
@@ -173,12 +167,20 @@ type LedgerProvenance = {
  */
 const REVERSIBLE_ENTRY_TYPES: ReadonlySet<string> = new Set(['payment', 'gift', 'credit']);
 
+export type DispatchUncertainStage =
+  | 'post_dispatch_throw'
+  | 'observation_finalize_throw'
+  | 'settlement_rollback'
+  | 'expired_after_dispatch';
+
 /** A live reservation, and the handle every later step is keyed on. */
 export interface RequestIntentHandle {
   id: string;
   apiKeyId: string;
   intentKey: string;
   holdUsd: Prisma.Decimal;
+  /** SHA-256 payload fingerprint bound to this intent key. */
+  payloadFingerprint?: string;
   /**
    * A2-425 — true when this reservation took back a key whose earlier attempt
    * was released without completing, i.e. this dispatch is a RETRY of that
@@ -207,6 +209,8 @@ export type IntentOpenResult =
   | { outcome: 'payload_mismatch' }
   /** Completed, but the response was too large to store. */
   | { outcome: 'not_replayable' }
+  /** C312 — Key crossed dispatch boundary and ended uncertain; fenced against duplicate send. */
+  | { outcome: 'dispatch_uncertain'; stage: string; intentId: string }
   /** The reservation lost the race, or the account is empty. */
   | { outcome: 'insufficient'; balanceUsd: string; requiredUsd: string };
 
@@ -852,7 +856,19 @@ export class BillingService {
     const expiresAt = new Date(Date.now() + (params.ttlMs ?? DEFAULT_HOLD_TTL_MS));
 
     try {
-      const intent = await this.prisma.$transaction(async (tx) => {
+      const result = await this.prisma.$transaction(async (tx) => {
+        // C312 (F2a/F2b) — check durable dispatch-uncertain tombstone BEFORE
+        // creating a new request_intent row so fencing survives TTL expiry,
+        // sweepExpiredIntents, purgeSettledIntents, and process restarts.
+        const tombstone = await tx.dispatchUncertainTombstone.findUnique({
+          where: {
+            apiKeyId_intentKey: { apiKeyId: params.apiKeyId, intentKey: params.intentKey },
+          },
+        });
+        if (tombstone) {
+          return { tombstone };
+        }
+
         const created = await tx.requestIntent.create({
           data: {
             apiKeyId: params.apiKeyId,
@@ -866,9 +882,21 @@ export class BillingService {
         });
 
         await BillingService.reserveInTx(tx, params.apiKeyId, hold);
-        return created;
+        return { intent: created };
       });
 
+      if ('tombstone' in result && result.tombstone) {
+        if (result.tombstone.payloadFingerprint !== params.payloadFingerprint) {
+          return { outcome: 'payload_mismatch' };
+        }
+        return {
+          outcome: 'dispatch_uncertain',
+          stage: result.tombstone.stage,
+          intentId: result.tombstone.intentId,
+        };
+      }
+
+      const intent = result.intent;
       return {
         outcome: 'opened',
         intent: {
@@ -876,6 +904,7 @@ export class BillingService {
           apiKeyId: intent.apiKeyId,
           intentKey: intent.intentKey,
           holdUsd: new Prisma.Decimal(intent.holdUsd),
+          payloadFingerprint: intent.payloadFingerprint,
         },
       };
     } catch (err) {
@@ -948,14 +977,32 @@ export class BillingService {
             requestId: existing.requestId ?? undefined,
           };
     }
+    // C312 (F2a/F2b) — durable dispatch-uncertain tombstone checked AFTER
+    // 'completed' (so a committed post-commit-drop replay still wins) and
+    // BEFORE 'held' / reclaimIntent (so a fenced key is never reopened).
+    const tombstone = await this.prisma.dispatchUncertainTombstone.findUnique({
+      where: { apiKeyId_intentKey: { apiKeyId, intentKey } },
+    });
+    if (tombstone) {
+      return {
+        outcome: 'dispatch_uncertain',
+        stage: tombstone.stage,
+        intentId: tombstone.intentId,
+      };
+    }
     if (existing.state === 'held') {
       return { outcome: 'in_flight' };
     }
-    // 'released' or 'expired': the first attempt under this key did NOT
-    // complete and was NOT charged. Refusing the retry would be the worst of
-    // both worlds — the caller is blocked for the whole retention window
-    // BECAUSE they asked for idempotency, and the request they wanted was never
-    // performed. Reclaim the key and let them through.
+    if (existing.dispatchBoundaryCrossedAt != null) {
+      return {
+        outcome: 'dispatch_uncertain',
+        stage: 'expired_after_dispatch',
+        intentId: existing.id,
+      };
+    }
+    // 'released' or 'expired' with no tombstone and no dispatch boundary crossed:
+    // the first attempt under this key did NOT complete and was NOT charged.
+    // Reclaim the key and let them through.
     return this.reclaimIntent(existing.id, params);
   }
 
@@ -979,8 +1026,20 @@ export class BillingService {
   ): Promise<IntentOpenResult> {
     try {
       const reclaimed = await this.prisma.$transaction(async (tx) => {
+        const tombstone = await tx.dispatchUncertainTombstone.findUnique({
+          where: {
+            apiKeyId_intentKey: { apiKeyId: params.apiKeyId, intentKey: params.intentKey },
+          },
+        });
+        if (tombstone) {
+          return { tombstone };
+        }
         const claimed = await tx.requestIntent.updateMany({
-          where: { id: intentId, state: { in: ['released', 'expired'] } },
+          where: {
+            id: intentId,
+            state: { in: ['released', 'expired'] },
+            dispatchBoundaryCrossedAt: null,
+          },
           data: {
             state: 'held',
             holdUsd: params.holdUsd,
@@ -994,8 +1053,15 @@ export class BillingService {
         });
         if (claimed.count !== 1) return null;
         await BillingService.reserveInTx(tx, params.apiKeyId, params.holdUsd);
-        return true;
+        return { opened: true as const };
       });
+      if (reclaimed && 'tombstone' in reclaimed && reclaimed.tombstone) {
+        return {
+          outcome: 'dispatch_uncertain',
+          stage: reclaimed.tombstone.stage,
+          intentId: reclaimed.tombstone.intentId,
+        };
+      }
       if (!reclaimed) return { outcome: 'in_flight' };
       return {
         outcome: 'opened',
@@ -1004,6 +1070,7 @@ export class BillingService {
           apiKeyId: params.apiKeyId,
           intentKey: params.intentKey,
           holdUsd: params.holdUsd,
+          payloadFingerprint: params.payloadFingerprint,
           reclaimed: true,
         },
       };
@@ -1123,11 +1190,84 @@ export class BillingService {
   ): Promise<boolean> {
     const claimed = await tx.requestIntent.updateMany({
       where: { id: intent.id, state: 'held' },
-      data: { state: 'released', completedAt: new Date() },
+      data: { state: 'released', completedAt: new Date(), dispatchBoundaryCrossedAt: null },
     });
     if (claimed.count !== 1) return false;
     await BillingService.releaseHoldInTx(tx, intent);
     return true;
+  }
+
+  /**
+   * C312 (F2a/F2b) — durably mark that a Gateway durable-settlement intent is
+   * crossing the physical-send boundary. If the process dies or Postgres is
+   * unreachable during post-dispatch error handling, `sweepExpiredIntents` will
+   * still materialize a durable tombstone when releasing the monetary hold.
+   */
+  async markDispatchBoundaryCrossed(intent: RequestIntentHandle): Promise<boolean> {
+    const updated = await this.prisma.requestIntent.updateMany({
+      where: { id: intent.id, state: 'held' },
+      data: { dispatchBoundaryCrossedAt: new Date() },
+    });
+    return updated.count === 1;
+  }
+
+  /**
+   * C312 (F2a/F2b) — persist a durable dispatch-uncertain tombstone keyed by
+   * `(apiKeyId, intentKey)`, cleanly separated from monetary hold release.
+   *
+   * Never overwrites a committed `'completed'` intent (preserving post-commit
+   * network-drop replay). When `releaseHold` is true, atomically releases the
+   * monetary hold in the same transaction so funds are never frozen while the
+   * tombstone permanently blocks `reclaimIntent`.
+   */
+  async recordDispatchUncertain(params: {
+    intent: RequestIntentHandle;
+    stage: DispatchUncertainStage;
+    connector: string;
+    model: string;
+    releaseHold?: boolean;
+  }): Promise<{ fenced: boolean; alreadyCompleted: boolean }> {
+    const { intent, stage, connector, model, releaseHold = false } = params;
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.requestIntent.findUnique({
+        where: {
+          apiKeyId_intentKey: { apiKeyId: intent.apiKeyId, intentKey: intent.intentKey },
+        },
+      });
+      if (existing?.state === 'completed') {
+        return { fenced: false, alreadyCompleted: true };
+      }
+
+      const fingerprint = existing?.payloadFingerprint ?? intent.payloadFingerprint ?? '';
+      await tx.dispatchUncertainTombstone.upsert({
+        where: {
+          apiKeyId_intentKey: { apiKeyId: intent.apiKeyId, intentKey: intent.intentKey },
+        },
+        create: {
+          apiKeyId: intent.apiKeyId,
+          intentKey: intent.intentKey,
+          intentId: intent.id,
+          payloadFingerprint: fingerprint,
+          stage,
+          connector,
+          model,
+        },
+        // First recorded uncertainty stage is immutable.
+        update: {},
+      });
+
+      if (releaseHold) {
+        const claimed = await tx.requestIntent.updateMany({
+          where: { id: intent.id, state: 'held' },
+          data: { state: 'expired', completedAt: new Date() },
+        });
+        if (claimed.count === 1) {
+          await BillingService.releaseHoldInTx(tx, intent);
+        }
+      }
+
+      return { fenced: true, alreadyCompleted: false };
+    });
   }
 
   /**
@@ -1233,8 +1373,39 @@ export class BillingService {
         apiKeyId: intent.apiKeyId,
         intentKey: intent.intentKey,
         holdUsd: new Prisma.Decimal(intent.holdUsd),
+        payloadFingerprint: intent.payloadFingerprint,
       };
-      if (await this.releaseIntent(handle, 'expired')) {
+      const expired = await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.requestIntent.updateMany({
+          where: { id: intent.id, state: 'held' },
+          data: { state: 'expired', completedAt: new Date() },
+        });
+        if (claimed.count !== 1) return false;
+        // C312 (F2a/F2b) — if this intent crossed the physical-send boundary on
+        // the Gateway durable-settlement lane, materialize (or preserve) a
+        // durable dispatch-uncertain tombstone BEFORE releasing the monetary
+        // hold so customer credit is freed without reopening reclaimIntent.
+        if (intent.dispatchBoundaryCrossedAt != null) {
+          await tx.dispatchUncertainTombstone.upsert({
+            where: {
+              apiKeyId_intentKey: { apiKeyId: intent.apiKeyId, intentKey: intent.intentKey },
+            },
+            create: {
+              apiKeyId: intent.apiKeyId,
+              intentKey: intent.intentKey,
+              intentId: intent.id,
+              payloadFingerprint: intent.payloadFingerprint,
+              stage: 'expired_after_dispatch',
+              connector: 'unknown',
+              model: 'unknown',
+            },
+            update: {},
+          });
+        }
+        await BillingService.releaseHoldInTx(tx, handle);
+        return true;
+      });
+      if (expired) {
         swept += 1;
         released = released.plus(handle.holdUsd);
         this.logger.warn(

@@ -32,7 +32,11 @@ import { sanitizeJsonResponse, JsonSanitizeError } from '../core/utils/json-sani
 import { getConfig } from '../config/env.schema';
 import { MetricsService } from '../metrics/metrics.service';
 import { OutputGuardMiddleware } from './output-guard/output-guard.middleware';
-import { BillingService, RequestIntentHandle } from '../billing/billing.service';
+import {
+  BillingService,
+  DispatchUncertainStage,
+  RequestIntentHandle,
+} from '../billing/billing.service';
 import { estimateCostUsd, promptCharLength } from '../billing/cost-estimate';
 import { mintServerIntentKey, intentPayloadFingerprint } from '../billing/intent';
 import {
@@ -1408,6 +1412,17 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
       return report;
     };
 
+    if (gatewayDurableSettlement && intent && this.billing) {
+      try {
+        await this.billing.markDispatchBoundaryCrossed(intent);
+      } catch (err) {
+        // Pre-dispatch DB failure before calling any connector: zero upstream
+        // send happened, so release the reservation cleanly for retry.
+        await this.releaseIntent(intent);
+        throw err;
+      }
+    }
+
     try {
       // AUP-CACHE-006 — the prompt-cache policy learns the tenant (= the
       // calling API key) from this routing context, never from the request.
@@ -1439,12 +1454,28 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
           this.logger.error('Failed to mark first-dispatch observation indeterminate');
         });
       }
-      // ARAS-0058 — hand the reservation back. A throw here means no response
-      // was produced and so no charge will be, and a hold nobody releases is a
-      // customer's money frozen until the expiry sweep. The sweep is the
-      // backstop for a process that dies, not the normal path for one that
-      // merely fails.
-      await this.releaseIntent(intent);
+      if (gatewayDurableSettlement && intent && this.billing) {
+        // C312 (F2b) — execution crossed the physical-send boundary and threw
+        // post-dispatch or during observation finalization. Record a durable
+        // dispatch-uncertain tombstone while releasing the monetary hold so
+        // customer funds are not frozen and same-key repeats stay fenced.
+        await this.recordDispatchUncertainSafe(intent, {
+          stage:
+            observationFailureStage === 'observation_finalize'
+              ? 'observation_finalize_throw'
+              : 'post_dispatch_throw',
+          connector: connectorName,
+          model: request.model ?? 'unknown',
+          releaseHold: true,
+        });
+      } else {
+        // ARAS-0058 — hand the reservation back. A throw here means no response
+        // was produced and so no charge will be, and a hold nobody releases is a
+        // customer's money frozen until the expiry sweep. The sweep is the
+        // backstop for a process that dies, not the normal path for one that
+        // merely fails.
+        await this.releaseIntent(intent);
+      }
       throw error;
     }
 
@@ -2088,10 +2119,19 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
           ' — the provider was paid and this spend is NOT recorded. Alert on this line.',
       );
       if (gatewayDurableSettlement) {
-        // C310 — Gateway durable-settlement lane: do NOT release the intent into
-        // a fresh-dispatch-eligible state (preserves the held/completed fence so
-        // a same-key repeat cannot trigger a second physical provider send) and
-        // do NOT release a successful terminal response without durable accounting.
+        // C310 / C312 (F2a) — Gateway durable-settlement lane: record a durable
+        // dispatch-uncertain tombstone (without clobbering an already-committed
+        // 'completed' intent) so TTL expiry / sweepExpiredIntents can release
+        // held_usd without reopening reclaimIntent, and never return terminal
+        // success without durable accounting.
+        if (intent && this.billing) {
+          await this.recordDispatchUncertainSafe(intent, {
+            stage: 'settlement_rollback',
+            connector: response.connector,
+            model: response.model,
+            releaseHold: false,
+          });
+        }
         throw new GatewaySettlementUncertainError({
           intentId: intent?.id ?? null,
           intentKey: intent?.intentKey ?? null,
@@ -2286,6 +2326,20 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
           ),
         };
 
+      case 'dispatch_uncertain':
+        return {
+          intent: null,
+          response: this.gateErrorResponse(
+            connectorName,
+            model,
+            'dispatch_uncertain',
+            'A previous attempt under this Idempotency-Key crossed the provider dispatch ' +
+              'boundary and ended with uncertain settlement or post-dispatch failure. ' +
+              'Reissuing under this key is fenced to prevent a duplicate provider send; ' +
+              'reconcile the original intent before retrying.',
+          ),
+        };
+
       case 'insufficient':
         return {
           intent: null,
@@ -2377,6 +2431,41 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
       this.logger.error(
         `ARAS-0058 billing: failed to release hold ${intent.id}: ` +
           (err instanceof Error ? err.message : String(err)),
+      );
+    }
+  }
+
+  /**
+   * C312 (F2a/F2b) — record a durable dispatch-uncertain tombstone without
+   * masking the primary error or falling back to `releaseIntent`. If Postgres
+   * is unreachable here, `dispatchBoundaryCrossedAt` remains non-null on the
+   * held intent so `sweepExpiredIntents` materializes the tombstone when it
+   * releases the monetary hold after TTL.
+   */
+  private async recordDispatchUncertainSafe(
+    intent: RequestIntentHandle,
+    params: {
+      stage: DispatchUncertainStage;
+      connector: string;
+      model: string;
+      releaseHold: boolean;
+    },
+  ): Promise<void> {
+    if (!this.billing) return;
+    try {
+      await this.billing.recordDispatchUncertain({
+        intent,
+        stage: params.stage,
+        connector: params.connector,
+        model: params.model,
+        releaseHold: params.releaseHold,
+      });
+    } catch (err) {
+      this.logger.error(
+        `C312 billing: failed to record dispatch-uncertain tombstone for intent ${intent.id} ` +
+          `(stage=${params.stage}, connector=${params.connector}, model=${params.model}): ` +
+          (err instanceof Error ? err.message : String(err)) +
+          ' — dispatchBoundaryCrossedAt remains set for sweep fencing.',
       );
     }
   }

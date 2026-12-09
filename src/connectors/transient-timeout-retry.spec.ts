@@ -235,6 +235,10 @@ function memoryDb(openingBalance = OPENING_BALANCE) {
         },
       ),
     },
+    dispatchUncertainTombstone: {
+      findUnique: vi.fn(async () => null),
+      upsert: vi.fn(async () => ({})),
+    },
     creditsLedger: {
       create: vi.fn(async ({ data }: { data: LedgerRow }) => {
         // The real unique index is global on `idempotencyKey`. Rejecting here is

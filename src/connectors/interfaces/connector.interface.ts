@@ -307,6 +307,7 @@ const ERROR_ACTION_MAP: Record<string, { retryable: boolean; recommendation: Err
   idempotency_conflict: { retryable: true, recommendation: 'wait' },
   idempotency_key_reused: { retryable: false, recommendation: 'abort' },
   idempotency_replay_unavailable: { retryable: false, recommendation: 'abort' },
+  dispatch_uncertain: { retryable: false, recommendation: 'abort' },
   request_cost_limit_exceeded: { retryable: false, recommendation: 'abort' },
 };
 

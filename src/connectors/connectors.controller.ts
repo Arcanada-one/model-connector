@@ -65,6 +65,7 @@ const HTTP_ERROR_STATUS: Record<string, HttpStatus> = {
   idempotency_conflict: HttpStatus.CONFLICT,
   idempotency_key_reused: HttpStatus.UNPROCESSABLE_ENTITY,
   idempotency_replay_unavailable: HttpStatus.CONFLICT,
+  dispatch_uncertain: HttpStatus.CONFLICT,
   request_cost_limit_exceeded: HttpStatus.BAD_REQUEST,
 };
 

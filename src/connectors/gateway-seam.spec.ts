@@ -30,8 +30,21 @@ interface StoredIntent {
   state: 'held' | 'completed' | 'released' | 'expired';
   requestId: string | null;
   response: unknown;
+  dispatchBoundaryCrossedAt: Date | null;
   completedAt: Date | null;
+  createdAt: Date;
   expiresAt: Date;
+}
+
+interface StoredTombstone {
+  apiKeyId: string;
+  intentKey: string;
+  intentId: string;
+  payloadFingerprint: string;
+  stage: string;
+  connector: string;
+  model: string;
+  createdAt: Date;
 }
 
 /**
@@ -42,9 +55,12 @@ interface StoredIntent {
  */
 function createInMemoryPrisma(options?: {
   onPersistTx?: (tx: unknown, fn: (tx: unknown) => Promise<unknown>) => Promise<unknown>;
+  failTombstoneUpsert?: () => boolean;
 }) {
   const intentsByKey = new Map<string, StoredIntent>();
   const intentsById = new Map<string, StoredIntent>();
+  const tombstonesByKey = new Map<string, StoredTombstone>();
+  const heldByApiKey = new Map<string, Prisma.Decimal>();
   let nextIntentSeq = 1;
   let nextRequestSeq = 1;
 
@@ -60,19 +76,76 @@ function createInMemoryPrisma(options?: {
     creditsBalance: {
       upsert: vi.fn(async () => ({})),
       update: vi.fn(async () => ({})),
-      findUnique: vi.fn(async () => ({
+      findUnique: vi.fn(async ({ where }: { where: { apiKeyId: string } }) => ({
         balanceUsd: new Prisma.Decimal(100),
-        heldUsd: new Prisma.Decimal(0),
+        heldUsd: heldByApiKey.get(where.apiKeyId) ?? new Prisma.Decimal(0),
       })),
     },
     $queryRaw: vi.fn(async () => [{ balance_usd: new Prisma.Decimal(100) }]),
-    $executeRaw: vi.fn(async () => 1),
+    $executeRaw: vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = Array.isArray(strings) ? strings.join('?') : String(strings);
+      if (sql.includes('held_usd = held_usd +')) {
+        const amount = new Prisma.Decimal(String(values[0]));
+        const apiKeyId = String(values[1]);
+        const cur = heldByApiKey.get(apiKeyId) ?? new Prisma.Decimal(0);
+        heldByApiKey.set(apiKeyId, cur.plus(amount));
+      } else if (sql.includes('GREATEST(held_usd -')) {
+        const amount = new Prisma.Decimal(String(values[0]));
+        const apiKeyId = String(values[1]);
+        const cur = heldByApiKey.get(apiKeyId) ?? new Prisma.Decimal(0);
+        const next = cur.minus(amount);
+        heldByApiKey.set(apiKeyId, next.isNegative() ? new Prisma.Decimal(0) : next);
+      }
+      return 1;
+    }),
+    dispatchUncertainTombstone: {
+      findUnique: vi.fn(
+        async ({
+          where,
+        }: {
+          where: { apiKeyId_intentKey: { apiKeyId: string; intentKey: string } };
+        }) => {
+          const row = tombstonesByKey.get(
+            keyOf(where.apiKeyId_intentKey.apiKeyId, where.apiKeyId_intentKey.intentKey),
+          );
+          return row ? { ...row } : null;
+        },
+      ),
+      upsert: vi.fn(
+        async ({
+          where,
+          create,
+        }: {
+          where: { apiKeyId_intentKey: { apiKeyId: string; intentKey: string } };
+          create: Omit<StoredTombstone, 'createdAt'>;
+          update: Record<string, never>;
+        }) => {
+          if (options?.failTombstoneUpsert?.()) {
+            throw new Error('simulated tombstone upsert DB outage');
+          }
+          const k = keyOf(where.apiKeyId_intentKey.apiKeyId, where.apiKeyId_intentKey.intentKey);
+          const existing = tombstonesByKey.get(k);
+          if (existing) return { ...existing };
+          const row: StoredTombstone = { ...create, createdAt: new Date() };
+          tombstonesByKey.set(k, row);
+          return { ...row };
+        },
+      ),
+    },
     requestIntent: {
       create: vi.fn(
         async ({
           data,
         }: {
-          data: Omit<StoredIntent, 'id' | 'requestId' | 'response' | 'completedAt'>;
+          data: Omit<
+            StoredIntent,
+            | 'id'
+            | 'requestId'
+            | 'response'
+            | 'dispatchBoundaryCrossedAt'
+            | 'completedAt'
+            | 'createdAt'
+          >;
         }) => {
           const k = keyOf(data.apiKeyId, data.intentKey);
           if (intentsByKey.has(k)) {
@@ -91,7 +164,9 @@ function createInMemoryPrisma(options?: {
             state: data.state,
             requestId: null,
             response: null,
+            dispatchBoundaryCrossedAt: null,
             completedAt: null,
+            createdAt: new Date(),
             expiresAt: data.expiresAt,
           };
           intentsByKey.set(k, row);
@@ -111,18 +186,54 @@ function createInMemoryPrisma(options?: {
           return row ? { ...row } : null;
         },
       ),
+      findMany: vi.fn(
+        async ({
+          where,
+          take,
+        }: {
+          where?: { state?: string; expiresAt?: { lt?: Date } };
+          take?: number;
+        }) => {
+          const rows = Array.from(intentsById.values()).filter((row) => {
+            if (where?.state && row.state !== where.state) return false;
+            if (where?.expiresAt?.lt && !(row.expiresAt < where.expiresAt.lt)) return false;
+            return true;
+          });
+          return rows.slice(0, take ?? rows.length).map((r) => ({ ...r }));
+        },
+      ),
+      deleteMany: vi.fn(
+        async ({ where }: { where?: { state?: { in?: string[] }; createdAt?: { lt?: Date } } }) => {
+          let count = 0;
+          for (const row of Array.from(intentsById.values())) {
+            if (where?.state?.in && !where.state.in.includes(row.state)) continue;
+            if (where?.createdAt?.lt && !(row.createdAt < where.createdAt.lt)) continue;
+            intentsById.delete(row.id);
+            intentsByKey.delete(keyOf(row.apiKeyId, row.intentKey));
+            count += 1;
+          }
+          return { count };
+        },
+      ),
       updateMany: vi.fn(
         async ({
           where,
           data,
         }: {
-          where: { id: string; state: string | { in: string[] } };
+          where: {
+            id: string;
+            state: string | { in: string[] };
+            dispatchBoundaryCrossedAt?: null;
+          };
           data: Partial<StoredIntent>;
         }) => {
           const row = intentsById.get(where.id);
           if (!row) return { count: 0 };
           const allowedStates = typeof where.state === 'string' ? [where.state] : where.state.in;
           if (!allowedStates.includes(row.state)) return { count: 0 };
+          if ('dispatchBoundaryCrossedAt' in where && where.dispatchBoundaryCrossedAt === null) {
+            if (row.dispatchBoundaryCrossedAt !== null) return { count: 0 };
+          }
           if (data.state !== undefined) row.state = data.state;
           if (data.holdUsd !== undefined) row.holdUsd = new Prisma.Decimal(data.holdUsd);
           if (data.expiresAt !== undefined) row.expiresAt = data.expiresAt;
@@ -130,10 +241,18 @@ function createInMemoryPrisma(options?: {
           if (data.response !== undefined) {
             row.response = data.response === Prisma.DbNull ? null : data.response;
           }
+          if (data.dispatchBoundaryCrossedAt !== undefined) {
+            row.dispatchBoundaryCrossedAt = data.dispatchBoundaryCrossedAt;
+          }
           if (data.completedAt !== undefined) row.completedAt = data.completedAt;
           return { count: 1 };
         },
       ),
+    },
+    firstDispatchObservation: {
+      create: vi.fn(async () => ({})),
+      update: vi.fn(async () => ({})),
+      findUnique: vi.fn(async () => null),
     },
   };
 
@@ -153,6 +272,8 @@ function createInMemoryPrisma(options?: {
     prisma: prisma as unknown as PrismaService,
     intentsByKey,
     intentsById,
+    tombstonesByKey,
+    heldByApiKey,
     setNextTxAsPersist(enabled: boolean) {
       failNextTx = enabled;
     },
@@ -503,7 +624,12 @@ describe('C310 Gateway seam — public DTO parsing, single-attempt clamp, and du
         'api-key-gw',
       );
       expect(repeat.status).toBe('error');
-      expect(repeat.error?.type).toBe('idempotency_conflict');
+      expect(repeat.error?.type).toBe('dispatch_uncertain');
+      expect(repeat.error?.retryable).toBe(false);
+      expect(repeat.error?.recommendation).toBe('abort');
+      expect(store.tombstonesByKey.get('api-key-gw::gw-route-key-rollback')?.stage).toBe(
+        'settlement_rollback',
+      );
       expect(synth.physicalSendCount).toBe(1);
     });
 
@@ -643,6 +769,383 @@ describe('C310 Gateway seam — public DTO parsing, single-attempt clamp, and du
         holdUsd: '0',
       });
       expect(replay.outcome).toBe('replay');
+    });
+  });
+
+  describe('4. C312 F2a/F2b durable dispatch-uncertain tombstone separated from hold release', () => {
+    it('F2a: sweepExpiredIntents releases held credit after TTL while tombstone permanently fences repeat across purge & restart', async () => {
+      const store = createInMemoryPrisma({
+        onPersistTx: async () => {
+          throw new Error('simulated SQL settlement rollback');
+        },
+      });
+      const billing = new BillingService(store.prisma);
+      const service = buildService(store.prisma, billing);
+
+      const synth = makeSyntheticConnector(async () => {
+        store.setNextTxAsPersist(true);
+        return {
+          id: 'ok-f2a-sweep',
+          connector: 'synthetic-gw',
+          model: 'synth-free',
+          result: 'provider output',
+          usage: { inputTokens: 40, outputTokens: 20, totalTokens: 60, costUsd: 0.002 },
+          latencyMs: 11,
+          status: 'success',
+        };
+      });
+      service.register(synth.connector);
+
+      await expect(
+        service.execute(
+          'synthetic-gw',
+          {
+            prompt: 'f2a sweep prompt',
+            model: 'synth-free',
+            gatewaySingleAttempt: true,
+            idempotencyKey: 'gw-f2a-sweep-key',
+          },
+          'api-key-f2a',
+        ),
+      ).rejects.toBeInstanceOf(GatewaySettlementUncertainError);
+
+      expect(synth.physicalSendCount).toBe(1);
+      const stored = store.intentsByKey.get('api-key-f2a::gw-f2a-sweep-key')!;
+      expect(stored.state).toBe('held');
+      expect(stored.dispatchBoundaryCrossedAt).not.toBeNull();
+      expect(store.tombstonesByKey.get('api-key-f2a::gw-f2a-sweep-key')?.stage).toBe(
+        'settlement_rollback',
+      );
+
+      // Simulate hold TTL expiry + maintenance sweep
+      stored.expiresAt = new Date(Date.now() - 10_000);
+      stored.holdUsd = new Prisma.Decimal('0.500000');
+      store.heldByApiKey.set('api-key-f2a', new Prisma.Decimal('0.500000'));
+
+      const sweep = await billing.sweepExpiredIntents();
+      expect(sweep.swept).toBe(1);
+      expect(sweep.releasedUsd).toBe('0.5');
+      expect(store.heldByApiKey.get('api-key-f2a')?.toString()).toBe('0');
+      expect(stored.state).toBe('expired');
+      // Tombstone survives sweep unchanged
+      expect(store.tombstonesByKey.get('api-key-f2a::gw-f2a-sweep-key')?.stage).toBe(
+        'settlement_rollback',
+      );
+
+      // Same-key repeat after TTL expiry + sweep must remain fenced (ZERO second send)
+      store.setNextTxAsPersist(false);
+      const afterSweep = await service.execute(
+        'synthetic-gw',
+        {
+          prompt: 'f2a sweep prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'gw-f2a-sweep-key',
+        },
+        'api-key-f2a',
+      );
+      expect(afterSweep.status).toBe('error');
+      expect(afterSweep.error?.type).toBe('dispatch_uncertain');
+      expect(synth.physicalSendCount).toBe(1);
+
+      // Even after purgeSettledIntents deletes the expired request_intent row AND a fresh
+      // BillingService/ConnectorsService instance simulates a process restart, key stays fenced
+      stored.createdAt = new Date(Date.now() - 86_400_000 * 30);
+      const purged = await billing.purgeSettledIntents(1000);
+      expect(purged).toBe(1);
+      expect(store.intentsByKey.has('api-key-f2a::gw-f2a-sweep-key')).toBe(false);
+
+      const restartedBilling = new BillingService(store.prisma);
+      const restartedService = buildService(store.prisma, restartedBilling);
+      restartedService.register(synth.connector);
+      const afterRestart = await restartedService.execute(
+        'synthetic-gw',
+        {
+          prompt: 'f2a sweep prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'gw-f2a-sweep-key',
+        },
+        'api-key-f2a',
+      );
+      expect(afterRestart.status).toBe('error');
+      expect(afterRestart.error?.type).toBe('dispatch_uncertain');
+      expect(afterRestart.error?.retryable).toBe(false);
+      expect(synth.physicalSendCount).toBe(1);
+    });
+
+    it('F2a crash/DB-outage fallback: sweepExpiredIntents materializes tombstone from dispatchBoundaryCrossedAt', async () => {
+      let dbDownForTombstone = false;
+      const store = createInMemoryPrisma({
+        onPersistTx: async () => {
+          dbDownForTombstone = true;
+          throw new Error('simulated total Postgres disconnect during settle');
+        },
+        failTombstoneUpsert: () => dbDownForTombstone,
+      });
+      const billing = new BillingService(store.prisma);
+      const service = buildService(store.prisma, billing);
+
+      const synth = makeSyntheticConnector(async () => {
+        store.setNextTxAsPersist(true);
+        return {
+          id: 'ok-crash',
+          connector: 'synthetic-gw',
+          model: 'synth-free',
+          result: 'provider output',
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20, costUsd: 0.001 },
+          latencyMs: 5,
+          status: 'success',
+        };
+      });
+      service.register(synth.connector);
+
+      await expect(
+        service.execute(
+          'synthetic-gw',
+          {
+            prompt: 'crash fallback prompt',
+            model: 'synth-free',
+            gatewaySingleAttempt: true,
+            idempotencyKey: 'gw-crash-key',
+          },
+          'api-key-crash',
+        ),
+      ).rejects.toBeInstanceOf(GatewaySettlementUncertainError);
+
+      // Tombstone write failed during outage, but dispatchBoundaryCrossedAt was persisted pre-send
+      expect(store.tombstonesByKey.has('api-key-crash::gw-crash-key')).toBe(false);
+      const stored = store.intentsByKey.get('api-key-crash::gw-crash-key')!;
+      expect(stored.dispatchBoundaryCrossedAt).not.toBeNull();
+
+      // DB recovers; TTL expires; sweepExpiredIntents releases hold AND installs tombstone
+      dbDownForTombstone = false;
+      stored.expiresAt = new Date(Date.now() - 10_000);
+      stored.holdUsd = new Prisma.Decimal('0.250000');
+      store.heldByApiKey.set('api-key-crash', new Prisma.Decimal('0.250000'));
+
+      const sweep = await billing.sweepExpiredIntents();
+      expect(sweep.swept).toBe(1);
+      expect(store.heldByApiKey.get('api-key-crash')?.toString()).toBe('0');
+      expect(store.tombstonesByKey.get('api-key-crash::gw-crash-key')?.stage).toBe(
+        'expired_after_dispatch',
+      );
+
+      // Repeat must stay fenced
+      const repeat = await service.execute(
+        'synthetic-gw',
+        {
+          prompt: 'crash fallback prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'gw-crash-key',
+        },
+        'api-key-crash',
+      );
+      expect(repeat.status).toBe('error');
+      expect(repeat.error?.type).toBe('dispatch_uncertain');
+      expect(synth.physicalSendCount).toBe(1);
+    });
+
+    it('F2b: post-dispatch connector throw fences key with tombstone and releases hold without reopening reclaimIntent', async () => {
+      const store = createInMemoryPrisma();
+      const billing = new BillingService(store.prisma);
+      const releaseSpy = vi.spyOn(billing, 'releaseIntent');
+      const service = buildService(store.prisma, billing);
+
+      const synth = makeSyntheticConnector(async () => {
+        // Simulate throwing after upstream transmit
+        throw new Error('simulated socket hangup after upstream write');
+      });
+      service.register(synth.connector);
+
+      await expect(
+        service.execute(
+          'synthetic-gw',
+          {
+            prompt: 'f2b connector throw prompt',
+            model: 'synth-free',
+            gatewaySingleAttempt: true,
+            idempotencyKey: 'f2b-throw-1',
+          },
+          'api-key-f2b',
+        ),
+      ).rejects.toThrow('simulated socket hangup after upstream write');
+
+      expect(synth.physicalSendCount).toBe(1);
+      expect(releaseSpy).not.toHaveBeenCalled();
+      expect(store.tombstonesByKey.get('api-key-f2b::f2b-throw-1')?.stage).toBe(
+        'post_dispatch_throw',
+      );
+      expect(store.intentsByKey.get('api-key-f2b::f2b-throw-1')?.state).toBe('expired');
+
+      const repeat = await service.execute(
+        'synthetic-gw',
+        {
+          prompt: 'f2b connector throw prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'f2b-throw-1',
+        },
+        'api-key-f2b',
+      );
+      expect(repeat.status).toBe('error');
+      expect(repeat.error?.type).toBe('dispatch_uncertain');
+      expect(synth.physicalSendCount).toBe(1);
+    });
+
+    it('F2b: finalizeFirstDispatchObservation throw fences key with observation_finalize_throw tombstone', async () => {
+      const store = createInMemoryPrisma();
+      const billing = new BillingService(store.prisma);
+      const releaseSpy = vi.spyOn(billing, 'releaseIntent');
+      const service = buildService(store.prisma, billing);
+
+      const synth = makeSyntheticConnector(async () => ({
+        id: 'ok-obs',
+        connector: 'synthetic-gw',
+        model: 'synth-free',
+        result: 'provider answered before observation finalize threw',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20, costUsd: 0 },
+        latencyMs: 5,
+        status: 'success',
+      }));
+      service.register(synth.connector);
+
+      // Force finalizeFirstDispatchObservation to throw after connector returns
+      vi.spyOn(
+        service as unknown as {
+          reserveFirstDispatchObservation: () => Promise<unknown>;
+        },
+        'reserveFirstDispatchObservation',
+      ).mockResolvedValue({ observationId: 'obs-1', observationKeySha256: 'hash-1' });
+      vi.spyOn(
+        service as unknown as {
+          finalizeFirstDispatchObservation: () => Promise<unknown>;
+        },
+        'finalizeFirstDispatchObservation',
+      ).mockRejectedValue(new Error('simulated observation finalize failure'));
+      vi.spyOn(
+        service as unknown as {
+          markFirstDispatchIndeterminate: () => Promise<void>;
+        },
+        'markFirstDispatchIndeterminate',
+      ).mockResolvedValue();
+
+      await expect(
+        service.execute(
+          'synthetic-gw',
+          {
+            prompt: 'f2b obs finalize prompt',
+            model: 'synth-free',
+            gatewaySingleAttempt: true,
+            idempotencyKey: 'gw-f2b-obs-key',
+            firstDispatchMeasurement: {
+              version: 'first-dispatch-measurement/v0',
+              corpusId: 'corpus-f2b',
+              caseId: 'case-obs-1',
+              roleId: 'role-1',
+              taskClassId: 'task-1',
+              commandId: 'cmd-1',
+              replayIndex: 1,
+              variant: 'baseline',
+              adapterBoundary: 'arcana-agent-system/driver/first-dispatch-v0',
+            },
+          },
+          'api-key-f2b-obs',
+        ),
+      ).rejects.toThrow('simulated observation finalize failure');
+
+      expect(synth.physicalSendCount).toBe(1);
+      expect(releaseSpy).not.toHaveBeenCalled();
+      expect(store.tombstonesByKey.get('api-key-f2b-obs::gw-f2b-obs-key')?.stage).toBe(
+        'observation_finalize_throw',
+      );
+
+      const repeat = await service.execute(
+        'synthetic-gw',
+        {
+          prompt: 'f2b obs finalize prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'gw-f2b-obs-key',
+        },
+        'api-key-f2b-obs',
+      );
+      expect(repeat.status).toBe('error');
+      expect(repeat.error?.type).toBe('dispatch_uncertain');
+      expect(synth.physicalSendCount).toBe(1);
+    });
+
+    it('preserves pre-dispatch failure retryability (no tombstone when reserveFirstDispatchObservation throws)', async () => {
+      const store = createInMemoryPrisma();
+      const billing = new BillingService(store.prisma);
+      const service = buildService(store.prisma, billing);
+
+      const synth = makeSyntheticConnector(async () => ({
+        id: 'ok-after-pre-dispatch',
+        connector: 'synthetic-gw',
+        model: 'synth-free',
+        result: 'succeeded on clean retry',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20, costUsd: 0 },
+        latencyMs: 5,
+        status: 'success',
+      }));
+      service.register(synth.connector);
+
+      const reserveSpy = vi
+        .spyOn(
+          service as unknown as {
+            reserveFirstDispatchObservation: () => Promise<unknown>;
+          },
+          'reserveFirstDispatchObservation',
+        )
+        .mockRejectedValueOnce(new Error('pre-dispatch reservation refused'));
+
+      await expect(
+        service.execute(
+          'synthetic-gw',
+          {
+            prompt: 'pre-dispatch retryable prompt',
+            model: 'synth-free',
+            gatewaySingleAttempt: true,
+            idempotencyKey: 'gw-predispatch-key',
+            firstDispatchMeasurement: {
+              version: 'first-dispatch-measurement/v0',
+              corpusId: 'corpus-pre',
+              caseId: 'case-pre-1',
+              roleId: 'role-1',
+              taskClassId: 'task-1',
+              commandId: 'cmd-2',
+              replayIndex: 1,
+              variant: 'baseline',
+              adapterBoundary: 'arcana-agent-system/driver/first-dispatch-v0',
+            },
+          },
+          'api-key-pre',
+        ),
+      ).rejects.toThrow('pre-dispatch reservation refused');
+
+      expect(synth.physicalSendCount).toBe(0);
+      expect(store.tombstonesByKey.has('api-key-pre::gw-predispatch-key')).toBe(false);
+      expect(store.intentsByKey.get('api-key-pre::gw-predispatch-key')?.state).toBe('released');
+      expect(
+        store.intentsByKey.get('api-key-pre::gw-predispatch-key')?.dispatchBoundaryCrossedAt,
+      ).toBeNull();
+
+      reserveSpy.mockRestore();
+      const retried = await service.execute(
+        'synthetic-gw',
+        {
+          prompt: 'pre-dispatch retryable prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'gw-predispatch-key',
+        },
+        'api-key-pre',
+      );
+      expect(retried.status).toBe('success');
+      expect(retried.result).toBe('succeeded on clean retry');
+      expect(synth.physicalSendCount).toBe(1);
     });
   });
 });

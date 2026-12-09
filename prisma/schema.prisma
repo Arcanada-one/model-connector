@@ -100,6 +100,7 @@ model ApiKey {
   creditsBalance    CreditsBalance?
   creditsLedger     CreditsLedger[]
   requestIntents    RequestIntent[]
+  dispatchUncertainTombstones DispatchUncertainTombstone[]
   strictSupplierIntents StrictSupplierIntent[]
   createdAt         DateTime           @default(now())
 }
@@ -638,12 +639,41 @@ model RequestIntent {
   /// freeze funds forever.
   expiresAt DateTime @map("expires_at")
 
+  /// C312 (F2a/F2b) — non-null once a Gateway durable-settlement intent has
+  /// crossed the physical-send boundary. Prevents sweepExpiredIntents or
+  /// reclaimIntent from ever reopening the key even if the process dies or SQL
+  /// is unreachable during post-dispatch error handling. Cleared ONLY on an
+  /// explicit committed A2-425 transient-timeout release.
+  dispatchBoundaryCrossedAt DateTime? @map("dispatch_boundary_crossed_at")
+
   createdAt   DateTime  @default(now()) @map("created_at")
   completedAt DateTime? @map("completed_at")
 
   @@unique([apiKeyId, intentKey])
   @@index([state, expiresAt])
   @@map("request_intent")
+}
+
+/// C312 (F2a/F2b) — durable dispatch-uncertainty tombstone separated from
+/// monetary holds. Keyed by (apiKeyId, intentKey) so sweepExpiredIntents and
+/// purgeSettledIntents can safely release held_usd and clean up expired
+/// request_intent rows without ever reopening reclaimIntent for a key whose
+/// physical upstream send status is uncertain.
+model DispatchUncertainTombstone {
+  apiKeyId           String   @map("api_key_id")
+  apiKey             ApiKey   @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
+  intentKey          String   @map("intent_key")
+  intentId           String   @map("intent_id")
+  payloadFingerprint String   @map("payload_fingerprint")
+  /// 'post_dispatch_throw' | 'observation_finalize_throw' | 'settlement_rollback' | 'expired_after_dispatch'
+  stage              String
+  connector          String
+  model              String
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  @@id([apiKeyId, intentKey])
+  @@index([intentId])
+  @@map("dispatch_uncertain_tombstone")
 }
 
 /// Independent BENCH token budget, preserving original campaign lineage.
