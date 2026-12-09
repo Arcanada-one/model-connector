@@ -59,19 +59,20 @@ COPY --from=build --chown=connector /app/prisma.config.ts ./
 # CONN-1666: Vault provider-key sourcing runs from the entrypoint at boot.
 COPY --from=build --chown=connector /app/scripts ./scripts
 
+# A2-228: the commit this image was built from, so /health can name it. Supplied by
+# docker-compose.yml from deploy/deploy.sh; empty in any build that does not pass it, which
+# /health reports as no build rather than as an old one.
+# Placed below CLI/apt/useradd/COPY layers so per-commit SHA changes never bust them,
+# and above bench-receiving-package.py seal which binds the sealed manifest to MC_BUILD_SHA.
+ARG MC_BUILD_SHA=
+ENV MC_BUILD_SHA=$MC_BUILD_SHA
+
 # Disabled BENCH source component only; no broker scripts, credentials or Journal.
 COPY deploy/bench-account-receiving.py deploy/bench-monetary-v2.disabled.json deploy/bench-receiving-package.py /app/deploy/
 RUN python3 -B /app/deploy/bench-receiving-package.py seal \
     && chmod 0555 /app/deploy && chmod 0444 /app/deploy/*
 
 COPY --chown=connector entrypoint.sh /usr/local/bin/entrypoint.sh
-
-# A2-228: the commit this image was built from, so /health can name it. Supplied by
-# docker-compose.yml from deploy/deploy.sh; empty in any build that does not pass it, which
-# /health reports as no build rather than as an old one.
-# Placed below CLI/apt/useradd/COPY layers so per-commit SHA changes never bust them.
-ARG MC_BUILD_SHA=
-ENV MC_BUILD_SHA=$MC_BUILD_SHA
 
 USER connector
 EXPOSE 3900
