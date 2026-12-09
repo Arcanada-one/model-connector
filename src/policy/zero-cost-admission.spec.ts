@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import {
   ZeroCostAdmissionService,
   ZERO_COST_ADMISSION_ENV_VAR,
+  MAX_EVIDENCE_TTL_MS,
   type ZeroCostEvidence,
   type ZeroCostTuple,
 } from './zero-cost-admission.service';
@@ -245,6 +246,104 @@ describe('ZeroCostAdmissionService (C287 Control A + C293)', () => {
       );
       expect(publicDecision.admitted).toBe(true);
       expect(publicDecision.code).toBe('ADMITTED');
+    });
+  });
+
+  describe('C299 Control A hardenings', () => {
+    it('rejects future-dated verified_at > nowMs with INVALID_EVIDENCE_TIMESTAMP', () => {
+      service.recordEvidence(validEvidence({ verified_at: NOW_MS + 1 }));
+      const decision = service.evaluate(
+        { ...BASE_TUPLE, data_classification: 'public' },
+        { nowMs: NOW_MS, env: ENABLED_ENV },
+      );
+      expect(decision.admitted).toBe(false);
+      expect(decision.code).toBe('INVALID_EVIDENCE_TIMESTAMP');
+    });
+
+    it('rejects ttl_ms > 86_400_000 (24h cap) with TTL_EXCEEDS_MAX and permits exact 86_400_000', () => {
+      service.recordEvidence(validEvidence({ ttl_ms: MAX_EVIDENCE_TTL_MS + 1 }));
+      const overCap = service.evaluate(
+        { ...BASE_TUPLE, data_classification: 'public' },
+        { nowMs: NOW_MS, env: ENABLED_ENV },
+      );
+      expect(overCap.admitted).toBe(false);
+      expect(overCap.code).toBe('TTL_EXCEEDS_MAX');
+
+      service.recordEvidence(validEvidence({ ttl_ms: MAX_EVIDENCE_TTL_MS }));
+      const atCap = service.evaluate(
+        { ...BASE_TUPLE, data_classification: 'public' },
+        { nowMs: NOW_MS, env: ENABLED_ENV },
+      );
+      expect(atCap.admitted).toBe(true);
+      expect(atCap.code).toBe('ADMITTED');
+    });
+
+    it('revokeEvidence(tuple) immediately denies subsequent evaluations with CANDIDATE_NOT_ADMITTED', () => {
+      service.recordEvidence(validEvidence({ data_privacy: 'no_provider_training' }));
+      const before = service.evaluate(
+        { ...BASE_TUPLE, data_classification: 'internal' },
+        { nowMs: NOW_MS, env: ENABLED_ENV },
+      );
+      expect(before.admitted).toBe(true);
+
+      expect(service.revokeEvidence(BASE_TUPLE)).toBe(true);
+      expect(service.revokeEvidence(BASE_TUPLE)).toBe(false);
+
+      const after = service.evaluate(
+        { ...BASE_TUPLE, data_classification: 'internal' },
+        { nowMs: NOW_MS, env: ENABLED_ENV },
+      );
+      expect(after.admitted).toBe(false);
+      expect(after.code).toBe('CANDIDATE_NOT_ADMITTED');
+
+      const record = service.getCandidate(BASE_TUPLE);
+      expect(record.status).toBe('CANDIDATE_NOT_ADMITTED');
+      expect(record.enabled).toBe(false);
+      expect(record.zero_cost_enforced).toBe(false);
+      expect(record.evidence).toBeNull();
+    });
+
+    it('trims whitespace-padded tuple fields and classification/privacy strings consistently', () => {
+      service.recordEvidence(
+        validEvidence({
+          account_id: `  ${BASE_TUPLE.account_id}\t`,
+          model_id: `\n${BASE_TUPLE.model_id}  `,
+          endpoint: `  ${BASE_TUPLE.endpoint}  `,
+          data_privacy: '  no_provider_training  ' as ZeroCostEvidence['data_privacy'],
+        }),
+      );
+
+      const record = service.getCandidate(BASE_TUPLE);
+      expect(record.tuple).toEqual(BASE_TUPLE);
+      expect(record.evidence?.data_privacy).toBe('no_provider_training');
+
+      const decision = service.evaluate(
+        {
+          account_id: ` ${BASE_TUPLE.account_id} `,
+          model_id: ` ${BASE_TUPLE.model_id} `,
+          endpoint: ` ${BASE_TUPLE.endpoint} `,
+          data_classification: '  internal  ',
+        },
+        { nowMs: NOW_MS, env: ENABLED_ENV },
+      );
+      expect(decision.admitted).toBe(true);
+      expect(decision.code).toBe('ADMITTED');
+      expect(decision.effective_classification).toBe('internal');
+
+      expect(
+        service.revokeEvidence({
+          account_id: `\t${BASE_TUPLE.account_id} `,
+          model_id: `${BASE_TUPLE.model_id}\n`,
+          endpoint: ` ${BASE_TUPLE.endpoint}`,
+        }),
+      ).toBe(true);
+
+      const postRevoke = service.evaluate(
+        { ...BASE_TUPLE, data_classification: ' public ' },
+        { nowMs: NOW_MS, env: ENABLED_ENV },
+      );
+      expect(postRevoke.admitted).toBe(false);
+      expect(postRevoke.code).toBe('CANDIDATE_NOT_ADMITTED');
     });
   });
 });
