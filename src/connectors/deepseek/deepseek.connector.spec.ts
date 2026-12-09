@@ -194,7 +194,8 @@ describe('DeepSeekConnector', () => {
       type: 'api',
       supportsStreaming: false,
       supportsJsonSchema: false,
-      supportsTools: false,
+      supportsTools: true,
+      supportsStructuredMessages: true,
     });
   });
 

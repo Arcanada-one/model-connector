@@ -93,6 +93,7 @@ import {
   type ProviderCredentialHealth,
 } from './provider-credential-health';
 import { recordDecisionLedgerIfApplicable } from './jev/decision-ledger';
+import { assertStructuredChatRequest } from './structured-chat';
 
 // CONN-0238 — capability mask for non-chat families surfaced via a chat connector.
 const NO_CAPS = {
@@ -981,6 +982,11 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
     apiKeyId: string,
   ): Promise<ConnectorResponse> {
     const connector = this.get(connectorName);
+
+    // C276/C303 — fail-closed capability and protocol gate for structured
+    // `extra.messages` / `extra.tools` / `extra.tool_choice` BEFORE any
+    // policy lookup, auth/credential check, billing reservation, or egress.
+    assertStructuredChatRequest(connectorName, connector.getCapabilities(), request);
 
     let policy: ApiKeyPolicy | null;
     try {

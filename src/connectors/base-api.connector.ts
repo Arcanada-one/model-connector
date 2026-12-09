@@ -7,6 +7,7 @@ import {
   ConnectorRequest,
   ConnectorResponse,
   ConnectorStatus,
+  ConnectorToolCall,
   CatalogRefreshResult,
   IConnector,
   ProviderModelMeta,
@@ -52,6 +53,7 @@ export function abortedAttemptMessage(
 export interface ParsedApiOutput {
   text: string;
   structured?: unknown;
+  tool_calls?: ConnectorToolCall[];
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -589,6 +591,7 @@ export abstract class BaseApiConnector implements IConnector {
         model: parsed.model || request.model || 'unknown',
         result: parsed.text,
         structured: parsed.structured,
+        ...(parsed.tool_calls !== undefined ? { tool_calls: parsed.tool_calls } : {}),
         usage: {
           inputTokens: parsed.inputTokens,
           outputTokens: reasoningNorm.outputTokens,

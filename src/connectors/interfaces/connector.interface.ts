@@ -70,6 +70,15 @@ export function retryAfterFields(delayMs: number): {
   return { retryAfter: ms, retryAfterSeconds: Math.ceil(ms / 1000) };
 }
 
+export interface ConnectorToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
 export interface ConnectorResponse {
   id: string;
   connector: string;
@@ -112,6 +121,12 @@ export interface ConnectorResponse {
   processingTier?: string;
   result: string;
   structured?: unknown;
+  /**
+   * C276/C303 — normalized OpenAI-compatible tool calls decoded from the
+   * provider response (`choices[0].message.tool_calls`). Absent when the
+   * provider returned no tool calls so legacy responses stay byte-identical.
+   */
+  tool_calls?: ConnectorToolCall[];
   usage: {
     inputTokens: number;
     outputTokens: number;
@@ -350,6 +365,12 @@ export interface ConnectorCapabilities {
   supportsStreaming: boolean;
   supportsJsonSchema: boolean;
   supportsTools: boolean;
+  /**
+   * C276/C303 — true ONLY for connectors with a proven, tested structured
+   * `extra.messages` encoder and response decoder on `/connectors/:name/execute`.
+   * Omitted or false fails closed in ConnectorsService before auth/egress.
+   */
+  supportsStructuredMessages?: boolean;
   maxTimeout: number;
   // CONN-0223 — optional field for connectors that expose a free tier.
   freeModels?: string[];

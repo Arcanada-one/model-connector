@@ -2,6 +2,7 @@ import { getProviderKeyOverride } from '../../policy/provider-key.context';
 import { BaseApiConnector, ParsedApiOutput } from '../base-api.connector';
 import { randomUUID } from 'node:crypto';
 import { deepSeekBodyOptions, parseDeepSeekOptions } from './deepseek-options';
+import { decodeOpenAiToolCalls, encodeStructuredChatPayload } from '../structured-chat';
 import {
   ConnectorCapabilities,
   ConnectorRequest,
@@ -13,7 +14,11 @@ import {
 interface DeepSeekChatResponse {
   model?: string;
   choices?: Array<{
-    message?: { content?: string | null; reasoning_content?: string | null };
+    message?: {
+      content?: string | null;
+      reasoning_content?: string | null;
+      tool_calls?: unknown[];
+    };
   }>;
   usage?: {
     prompt_tokens?: number;
@@ -180,8 +185,9 @@ function withListPrice(meta: ProviderModelMeta): ProviderModelMeta {
 /**
  * Native adapter for the official DeepSeek OpenAI-compatible API.
  *
- * The provider supports more features than this bounded adapter advertises:
- * streaming, tools, and JSON schema remain false until implemented and tested.
+ * Structured multi-turn messages and function tools (`extra.messages`,
+ * `extra.tools`, `extra.tool_choice`, and response `tool_calls`) are supported
+ * and tested; streaming and JSON schema remain false until implemented.
  * @see https://api-docs.deepseek.com/
  */
 export class DeepSeekConnector extends BaseApiConnector {
@@ -256,17 +262,19 @@ export class DeepSeekConnector extends BaseApiConnector {
   }
 
   protected buildRequestBody(request: ConnectorRequest): unknown {
-    if (typeof request.prompt !== 'string') {
+    if (request.extra?.messages === undefined && typeof request.prompt !== 'string') {
       throw new Error('deepseek connector requires string prompt');
     }
-    const messages: Array<{ role: string; content: string }> = [];
-    if (request.systemPrompt) messages.push({ role: 'system', content: request.systemPrompt });
-    messages.push({ role: 'user', content: request.prompt });
+    const { messages, tools, tool_choice } = encodeStructuredChatPayload(request, {
+      allowContentBlocks: false,
+    });
 
     const body: Record<string, unknown> = {
       model: request.model || DEFAULT_MODEL,
       messages,
       stream: false,
+      ...(tools !== undefined ? { tools } : {}),
+      ...(tool_choice !== undefined ? { tool_choice } : {}),
       ...deepSeekBodyOptions(request),
     };
     const extra = request.extra ?? {};
@@ -331,6 +339,7 @@ export class DeepSeekConnector extends BaseApiConnector {
             },
           }
         : {};
+    const tool_calls = decodeOpenAiToolCalls(message.tool_calls);
     return {
       text: message.content || '',
       structured: {
@@ -342,6 +351,7 @@ export class DeepSeekConnector extends BaseApiConnector {
         // AUP-CACHE-003 says a connector must never do.
         ...cacheCounts,
       },
+      ...(tool_calls !== undefined ? { tool_calls } : {}),
       model: json.model || request.model || DEFAULT_MODEL,
       ...modelSubstitution(request.model, json.model),
       inputTokens: usage?.prompt_tokens ?? 0,
@@ -371,7 +381,8 @@ export class DeepSeekConnector extends BaseApiConnector {
       modelMeta,
       supportsStreaming: false,
       supportsJsonSchema: false,
-      supportsTools: false,
+      supportsTools: true,
+      supportsStructuredMessages: true,
       maxTimeout: 300_000,
     };
   }

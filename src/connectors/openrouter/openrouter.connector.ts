@@ -6,11 +6,11 @@ import {
   ConnectorCapabilities,
   ConnectorRequest,
   ConnectorResponse,
-  ContentBlock,
   ProviderModelMeta,
 } from '../interfaces/connector.interface';
 import { normalizePerMTokPrice } from '../dto/catalog.dto';
 import { normalizeReasoningSubset } from '../normalize-reasoning-usage';
+import { decodeOpenAiToolCalls, encodeStructuredChatPayload } from '../structured-chat';
 // CONN-1665 — per-request provider-key override (set by ConnectorsService.execute).
 import { getProviderKeyOverride } from '../../policy/provider-key.context';
 
@@ -23,7 +23,7 @@ interface OpenRouterResponse {
   model: string;
   choices: Array<{
     index: number;
-    message: { role: string; content: string | null };
+    message: { role: string; content: string | null; tool_calls?: unknown[] };
     finish_reason: string;
   }>;
   usage?: {
@@ -240,16 +240,15 @@ export class OpenRouterConnector extends BaseApiConnector {
   }
 
   protected buildRequestBody(request: ConnectorRequest): unknown {
-    const messages: Array<{ role: string; content: string | ContentBlock[] }> = [];
-
-    if (request.systemPrompt) {
-      messages.push({ role: 'system', content: request.systemPrompt });
-    }
-    messages.push({ role: 'user', content: request.prompt });
+    const { messages, tools, tool_choice } = encodeStructuredChatPayload(request, {
+      allowContentBlocks: true,
+    });
 
     const body: Record<string, unknown> = {
       model: request.model || DEFAULT_MODEL,
       messages,
+      ...(tools !== undefined ? { tools } : {}),
+      ...(tool_choice !== undefined ? { tool_choice } : {}),
     };
 
     if (request.responseFormat?.type === 'json_object') {
@@ -289,8 +288,10 @@ export class OpenRouterConnector extends BaseApiConnector {
       outputTokens: json.usage?.completion_tokens ?? 0,
       reasoningOutputTokens: json.usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
     });
+    const tool_calls = decodeOpenAiToolCalls(choice.message.tool_calls);
     return {
       text: choice.message.content || '',
+      ...(tool_calls !== undefined ? { tool_calls } : {}),
       model: json.model || request.model || DEFAULT_MODEL,
       inputTokens: json.usage?.prompt_tokens ?? 0,
       outputTokens: reasoningNorm.outputTokens,
@@ -317,6 +318,7 @@ export class OpenRouterConnector extends BaseApiConnector {
       supportsStreaming: false,
       supportsJsonSchema: true,
       supportsTools: true,
+      supportsStructuredMessages: true,
       maxTimeout: 300_000,
     };
   }
