@@ -80,13 +80,49 @@ if [[ -n "${PREV_IMAGE_ID}" && -n "${APP_IMAGE}" ]]; then
   docker tag "${PREV_IMAGE_ID}" "${PREV_TAG}"
 fi
 
+POLL_ATTEMPTS="${DEPLOY_POLL_ATTEMPTS:-30}"
+POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-2}"
+
 rollback() {
   local reason="$1"
   echo "FAIL: ${reason}" >&2
   if [[ -n "${PREV_TAG}" && -n "${APP_IMAGE}" ]]; then
     echo "[deploy] rolling back ${APP_IMAGE} to ${PREV_TAG}" >&2
     docker tag "${PREV_TAG}" "${APP_IMAGE}" >&2 || true
-    "${COMPOSE[@]}" up -d --no-build >&2 || true
+    "${COMPOSE[@]}" up -d --no-build --force-recreate >&2 || true
+
+    local rb_verified=0
+    local rb_health="unknown"
+    local rb_health_json=""
+    local rb_attempt
+    for ((rb_attempt = 1; rb_attempt <= POLL_ATTEMPTS; rb_attempt++)); do
+      rb_health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${CONTAINER}" 2>/dev/null || true)"
+      if [[ "${rb_health}" == "healthy" ]]; then
+        rb_health_json="$(curl -fsS --max-time 5 http://127.0.0.1:3900/health 2>/dev/null || true)"
+        if [[ -n "${rb_health_json}" ]] && python3 - "${rb_health_json}" <<'PY'
+import json
+import sys
+
+try:
+    health = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+
+if not isinstance(health, dict) or health.get("status") != "ok":
+    sys.exit(1)
+PY
+        then
+          rb_verified=1
+          break
+        fi
+      fi
+      sleep "${POLL_INTERVAL}"
+    done
+    if [[ "${rb_verified}" == 1 ]]; then
+      echo "[deploy] rollback verified healthy (${PREV_TAG})" >&2
+    else
+      echo "[deploy] WARNING: rollback health verification failed (health=${rb_health:-unknown})" >&2
+    fi
   else
     echo "[deploy] no :previous image captured; skipping rollback" >&2
   fi
@@ -98,8 +134,6 @@ rollback() {
 # entrypoint.sh runs `prisma migrate deploy` before exec'ing node, so /health
 # only comes up after pending migrations succeed. Poll Docker health + /health
 # build SHA + /health/ready checks, and roll back to :previous on failure.
-POLL_ATTEMPTS="${DEPLOY_POLL_ATTEMPTS:-30}"
-POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-2}"
 verified=0
 health_status="unknown"
 for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
@@ -118,9 +152,15 @@ try:
 except ValueError:
     sys.exit(1)
 
-build_sha = ((health.get("build") or {}).get("sha") or "").strip().lower()
-checks = ready.get("checks") or {}
-if expected_sha and build_sha != expected_sha:
+if not isinstance(health, dict) or not isinstance(ready, dict):
+    sys.exit(1)
+
+build = health.get("build")
+build_sha = ((build.get("sha") if isinstance(build, dict) else "") or "").strip().lower()
+checks = ready.get("checks")
+if not isinstance(checks, dict):
+    sys.exit(1)
+if not expected_sha or health.get("status") != "ok" or build_sha != expected_sha:
     sys.exit(1)
 if checks.get("database") != "ok" or checks.get("requiredProviders") != "ok":
     sys.exit(1)

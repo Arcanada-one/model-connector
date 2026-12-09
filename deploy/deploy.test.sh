@@ -53,7 +53,8 @@ if [[ "$url" == *"/health/ready" ]]; then
   printf '{"status":"ok","checks":{"database":"%s","requiredProviders":"%s"}}\n' "$db" "$req"
 elif [[ "$url" == *"/health" ]]; then
   sha="${MOCK_HEALTH_SHA:-0000000000000000000000000000000000000001}"
-  printf '{"status":"ok","build":{"sha":"%s","source":"MC_BUILD_SHA"}}\n' "$sha"
+  status="${MOCK_HEALTH_BODY_STATUS:-ok}"
+  printf '{"status":"%s","build":{"sha":"%s","source":"MC_BUILD_SHA"}}\n' "$status" "$sha"
 fi
 MOCK
 cat >"$fixture/bin/sleep" <<'MOCK'
@@ -62,6 +63,9 @@ exit 0
 MOCK
 cat >"$fixture/bin/git" <<'MOCK'
 #!/usr/bin/env bash
+if [[ "${MOCK_EMPTY_GIT_SHA:-0}" == 1 ]]; then
+  exit 0
+fi
 printf '%040d\n' 1
 MOCK
 chmod 0755 "$fixture/bin/"*
@@ -90,19 +94,38 @@ if FAIL_HEALTH=1 bash "$fixture/repo/deploy/deploy.sh" >"$fixture/health-output"
   echo 'FAIL health failure accepted' >&2; exit 1
 fi
 rg -qxF 'tag model-connector-model-connector:previous model-connector-model-connector' "$COMMANDS"
-[[ "$(grep -cxF 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build' "$COMMANDS")" == 2 ]]
+rg -qxF 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build --force-recreate' "$COMMANDS"
+rg -q 'rollback health verification failed' "$fixture/health-output"
 ! rg -q ' logs' "$COMMANDS"
 : >"$COMMANDS"
 if MOCK_HEALTH_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef bash "$fixture/repo/deploy/deploy.sh" >"$fixture/sha-output" 2>&1; then
   echo 'FAIL mismatched build.sha accepted' >&2; exit 1
 fi
 rg -qxF 'tag model-connector-model-connector:previous model-connector-model-connector' "$COMMANDS"
+rg -qxF 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build --force-recreate' "$COMMANDS"
+rg -q 'rollback verified healthy' "$fixture/sha-output"
+: >"$COMMANDS"
+if MOCK_EMPTY_GIT_SHA=1 bash "$fixture/repo/deploy/deploy.sh" >"$fixture/empty-sha-output" 2>&1; then
+  echo 'FAIL empty MC_BUILD_SHA accepted' >&2; exit 1
+fi
+rg -qxF 'tag model-connector-model-connector:previous model-connector-model-connector' "$COMMANDS"
+rg -qxF 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build --force-recreate' "$COMMANDS"
+rg -q 'rollback verified healthy' "$fixture/empty-sha-output"
+: >"$COMMANDS"
+if MOCK_HEALTH_BODY_STATUS=degraded bash "$fixture/repo/deploy/deploy.sh" >"$fixture/health-status-output" 2>&1; then
+  echo 'FAIL non-ok /health status accepted' >&2; exit 1
+fi
+rg -qxF 'tag model-connector-model-connector:previous model-connector-model-connector' "$COMMANDS"
+rg -qxF 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build --force-recreate' "$COMMANDS"
+rg -q 'rollback health verification failed' "$fixture/health-status-output"
 : >"$COMMANDS"
 if MOCK_READY_REQ=error bash "$fixture/repo/deploy/deploy.sh" >"$fixture/ready-output" 2>&1; then
   echo 'FAIL failed requiredProviders accepted' >&2; exit 1
 fi
 rg -qxF 'tag model-connector-model-connector:previous model-connector-model-connector' "$COMMANDS"
-! rg -q 'fixture-secret-never-log' "$fixture/fail-output" "$fixture/pass-output" "$fixture/health-output" "$fixture/sha-output" "$fixture/ready-output"
+rg -qxF 'compose -f docker-compose.yml -f docker-compose.codex.yml up -d --no-build --force-recreate' "$COMMANDS"
+rg -q 'rollback verified healthy' "$fixture/ready-output"
+! rg -q 'fixture-secret-never-log' "$fixture/fail-output" "$fixture/pass-output" "$fixture/health-output" "$fixture/sha-output" "$fixture/empty-sha-output" "$fixture/health-status-output" "$fixture/ready-output"
 echo 'PASS deploy build-first, :previous rollback, readiness+sha gate, DEPLOY_VERIFIED_READY, no logs'
 
 # EMBEDDING_API_URL declaration: only an absent or blank key is filled, an operator value is kept.

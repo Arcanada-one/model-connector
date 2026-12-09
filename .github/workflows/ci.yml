@@ -606,7 +606,7 @@ jobs:
           printf 'published image verification: PASS\n'
 
   deploy:
-    needs: [lint-and-test]
+    needs: lint-and-test
     if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.lint-and-test.outputs.deploy_changed == 'false'
     # INFRA-0417 / SEC-0063. This job used to be an `appleboy/ssh-action` step
     # holding an SSH private key, connecting to a host named by the DEPLOY_HOST
