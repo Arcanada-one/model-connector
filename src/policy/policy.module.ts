@@ -3,9 +3,10 @@
 
 import { Module } from '@nestjs/common';
 import { PolicyService } from './policy.service';
+import { ZeroCostAdmissionService } from './zero-cost-admission.service';
 
 @Module({
-  providers: [PolicyService],
-  exports: [PolicyService],
+  providers: [PolicyService, ZeroCostAdmissionService],
+  exports: [PolicyService, ZeroCostAdmissionService],
 })
 export class PolicyModule {}
