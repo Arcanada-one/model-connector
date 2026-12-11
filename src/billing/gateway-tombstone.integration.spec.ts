@@ -14,9 +14,13 @@ import type { Queue } from 'bullmq';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BillingService } from './billing.service';
+import { intentPayloadFingerprint } from './intent';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConnectorsController } from '../connectors/connectors.controller';
-import { ConnectorsService } from '../connectors/connectors.service';
+import {
+  ConnectorsService,
+  GatewaySettlementUncertainError,
+} from '../connectors/connectors.service';
 import { ImageGenerationService } from '../connectors/image-generation/image-generation.service';
 import { CascadeRouterService } from '../connectors/cascade/cascade-router.service';
 import { BaseApiConnector } from '../connectors/base-api.connector';
@@ -463,5 +467,251 @@ describe('C312 F2a/F2b durable dispatch-uncertain tombstone (real Postgres + HTT
     expect(retryTo.status).toBe('success');
     expect(retryTo.result).toBe('retry succeeded');
     expect(timeoutCalls).toBe(2);
+  });
+
+  it('M1 (real Postgres + HTTP): fails closed with HTTP 409 and zero upstream sends when intent expires before markDispatchBoundaryCrossed', async () => {
+    const connector = new SyntheticBaseApiConnector(async () => ({
+      id: 'resp-m1-never',
+      connector: 'synth-api',
+      model: 'synth-paid',
+      result: 'must never be dispatched',
+      usage: { inputTokens: 50, outputTokens: 25, totalTokens: 75, costUsd: 0.001 },
+      latencyMs: 10,
+      status: 'success',
+    }));
+
+    const billing = new BillingService(prisma);
+    const svc = makeService(prisma, billing, connector);
+    const mod = await Test.createTestingModule({
+      controllers: [ConnectorsController],
+      providers: [
+        { provide: ConnectorsService, useValue: svc },
+        { provide: ImageGenerationService, useValue: {} },
+        { provide: CascadeRouterService, useValue: {} },
+      ],
+    }).compile();
+    const adapter = new FastifyAdapter();
+    adapter.getInstance().addHook('onRequest', async (req) => {
+      (req as unknown as { apiKey?: { id: string } }).apiKey = { id: KEY_ID };
+    });
+    const app = mod.createNestApplication<NestFastifyApplication>(adapter);
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+
+    try {
+      const origMark = billing.markDispatchBoundaryCrossed.bind(billing);
+      const markSpy = vi
+        .spyOn(billing, 'markDispatchBoundaryCrossed')
+        .mockImplementationOnce(async (intent) => {
+          await prisma.requestIntent.update({
+            where: { id: intent.id },
+            data: { expiresAt: new Date(Date.now() - 5_000) },
+          });
+          const swept = await billing.sweepExpiredIntents();
+          expect(swept.swept).toBe(1);
+          return origMark(intent);
+        });
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/execute',
+        headers: { 'idempotency-key': 'pg-m1-key-1' },
+        payload: {
+          connector: 'synth-api',
+          model: 'synth-paid',
+          prompt: 'real postgres m1 pre-dispatch sweep race',
+          gatewaySingleAttempt: true,
+        },
+      });
+      markSpy.mockRestore();
+
+      expect(res.statusCode).toBe(409);
+      expect(res.json().status).toBe('error');
+      expect(res.json().error?.type).toBe('idempotency_conflict');
+      expect(connector.physicalSendCount).toBe(0);
+
+      const intentRow = await prisma.requestIntent.findUnique({
+        where: { apiKeyId_intentKey: { apiKeyId: KEY_ID, intentKey: 'pg-m1-key-1' } },
+      });
+      expect(intentRow?.state).toBe('expired');
+      expect(intentRow?.dispatchBoundaryCrossedAt).toBeNull();
+
+      const reqCount = await prisma.request.count({ where: { apiKeyId: KEY_ID } });
+      expect(reqCount).toBe(0);
+      const chargeCount = await prisma.creditsLedger.count({
+        where: { apiKeyId: KEY_ID, entryType: 'charge' },
+      });
+      expect(chargeCount).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('M2 (real PG16 TOCTOU): pause sweepExpiredIntents between findMany and $transaction -> markDispatchBoundaryCrossed -> tombstone exists and survives purgeSettledIntents', async () => {
+    const billing = new BillingService(prisma);
+    const connector = new SyntheticBaseApiConnector(async () => ({
+      id: 'resp-m2-never',
+      connector: 'synth-api',
+      model: 'synth-paid',
+      result: 'must never redispatch after m2 fence',
+      usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20, costUsd: 0.0002 },
+      latencyMs: 5,
+      status: 'success',
+    }));
+    const svc = makeService(prisma, billing, connector);
+
+    const payloadFingerprint = intentPayloadFingerprint({
+      connector: 'synth-api',
+      prompt: 'real pg16 m2 toctou prompt',
+      model: 'synth-paid',
+      gatewaySingleAttempt: true,
+    });
+    const opened = await billing.openIntent({
+      apiKeyId: KEY_ID,
+      intentKey: 'pg-m2-toctou-key',
+      clientSupplied: true,
+      payloadFingerprint,
+      holdUsd: '0.500000',
+      ttlMs: 1_000,
+    });
+    expect(opened.outcome).toBe('opened');
+    if (opened.outcome !== 'opened') throw new Error('expected opened');
+
+    await prisma.requestIntent.update({
+      where: { id: opened.intent.id },
+      data: { expiresAt: new Date(Date.now() - 5_000) },
+    });
+
+    // Deterministically pause sweepExpiredIntents AFTER findMany (which loaded
+    // dispatchBoundaryCrossedAt = null) and BEFORE its $transaction begins.
+    const origTx = prisma.$transaction.bind(prisma);
+    let pausedOnce = false;
+    const txSpy = vi.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => {
+      if (!pausedOnce) {
+        pausedOnce = true;
+        return billing.markDispatchBoundaryCrossed(opened.intent).then((marked) => {
+          expect(marked).toBe(true);
+          return (origTx as (...a: unknown[]) => unknown)(...args);
+        });
+      }
+      return (origTx as (...a: unknown[]) => unknown)(...args);
+    }) as typeof prisma.$transaction);
+
+    const sweep = await billing.sweepExpiredIntents();
+    txSpy.mockRestore();
+
+    expect(sweep.swept).toBe(1);
+    const balAfterSweep = await prisma.creditsBalance.findUnique({ where: { apiKeyId: KEY_ID } });
+    expect(new Prisma.Decimal(balAfterSweep!.heldUsd).equals(0)).toBe(true);
+
+    const tomb = await prisma.dispatchUncertainTombstone.findUnique({
+      where: { apiKeyId_intentKey: { apiKeyId: KEY_ID, intentKey: 'pg-m2-toctou-key' } },
+    });
+    expect(tomb).not.toBeNull();
+    expect(tomb?.stage).toBe('expired_after_dispatch');
+
+    // Purge expired RequestIntent rows past retention -> tombstone still fences repeat
+    await prisma.requestIntent.update({
+      where: { id: opened.intent.id },
+      data: { createdAt: new Date(Date.now() - 86_400_000 * 30) },
+    });
+    const purged = await billing.purgeSettledIntents(1_000);
+    expect(purged).toBe(1);
+
+    const repeat = await svc.execute(
+      'synth-api',
+      {
+        prompt: 'real pg16 m2 toctou prompt',
+        model: 'synth-paid',
+        gatewaySingleAttempt: true,
+        idempotencyKey: 'pg-m2-toctou-key',
+      },
+      KEY_ID,
+    );
+    expect(repeat.status).toBe('error');
+    expect(repeat.error?.type).toBe('dispatch_uncertain');
+    expect(repeat.error?.retryable).toBe(false);
+    expect(connector.physicalSendCount).toBe(0);
+  });
+
+  it('M3 (real Postgres): mid-flight sweep expiry before persistAndSettle throws GatewaySettlementUncertainError and does not emit request_settled or zero-charge success', async () => {
+    const billing = new BillingService(prisma);
+    const connector = new SyntheticBaseApiConnector(async () => {
+      const held = await prisma.requestIntent.findUnique({
+        where: { apiKeyId_intentKey: { apiKeyId: KEY_ID, intentKey: 'pg-m3-slow-key' } },
+      });
+      expect(held?.state).toBe('held');
+      expect(held?.dispatchBoundaryCrossedAt).not.toBeNull();
+      await prisma.requestIntent.update({
+        where: { id: held!.id },
+        data: { expiresAt: new Date(Date.now() - 10_000) },
+      });
+      const swept = await billing.sweepExpiredIntents();
+      expect(swept.swept).toBe(1);
+
+      return {
+        id: 'resp-m3-slow',
+        connector: 'synth-api',
+        model: 'synth-paid',
+        result: 'slow paid provider answer after sweep',
+        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150, costUsd: 0.0015 },
+        latencyMs: 65_000,
+        status: 'success',
+      };
+    });
+    const svc = makeService(prisma, billing, connector);
+    const logSpy = vi.spyOn(
+      (svc as unknown as { logger: { log: (entry: unknown) => void } }).logger,
+      'log',
+    );
+
+    await expect(
+      svc.execute(
+        'synth-api',
+        {
+          prompt: 'real postgres m3 slow upstream prompt',
+          model: 'synth-paid',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'pg-m3-slow-key',
+        },
+        KEY_ID,
+      ),
+    ).rejects.toBeInstanceOf(GatewaySettlementUncertainError);
+
+    expect(connector.physicalSendCount).toBe(1);
+    const settledLogs = logSpy.mock.calls.filter(
+      ([entry]) =>
+        typeof entry === 'object' &&
+        entry !== null &&
+        (entry as { msg?: unknown }).msg === 'request_settled',
+    );
+    expect(settledLogs).toHaveLength(0);
+
+    // Transaction rolled back: no Request row and no charge row committed
+    const reqCount = await prisma.request.count({ where: { apiKeyId: KEY_ID } });
+    expect(reqCount).toBe(0);
+    const chargeCount = await prisma.creditsLedger.count({
+      where: { apiKeyId: KEY_ID, entryType: 'charge' },
+    });
+    expect(chargeCount).toBe(0);
+
+    const tomb = await prisma.dispatchUncertainTombstone.findUnique({
+      where: { apiKeyId_intentKey: { apiKeyId: KEY_ID, intentKey: 'pg-m3-slow-key' } },
+    });
+    expect(tomb?.stage).toBe('expired_after_dispatch');
+
+    const repeat = await svc.execute(
+      'synth-api',
+      {
+        prompt: 'real postgres m3 slow upstream prompt',
+        model: 'synth-paid',
+        gatewaySingleAttempt: true,
+        idempotencyKey: 'pg-m3-slow-key',
+      },
+      KEY_ID,
+    );
+    expect(repeat.status).toBe('error');
+    expect(repeat.error?.type).toBe('dispatch_uncertain');
+    expect(connector.physicalSendCount).toBe(1);
   });
 });

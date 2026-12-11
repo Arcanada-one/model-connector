@@ -1376,16 +1376,29 @@ export class BillingService {
         payloadFingerprint: intent.payloadFingerprint,
       };
       const expired = await this.prisma.$transaction(async (tx) => {
-        const claimed = await tx.requestIntent.updateMany({
-          where: { id: intent.id, state: 'held' },
-          data: { state: 'expired', completedAt: new Date() },
-        });
-        if (claimed.count !== 1) return false;
+        // C312 M2 — atomically claim `'held' -> 'expired'` and read the
+        // POST-LOCK `dispatch_boundary_crossed_at` from PostgreSQL instead of
+        // trusting the stale pre-transaction `findMany` snapshot. Combined with
+        // M1 checking `markDispatchBoundaryCrossed()`'s boolean return, Postgres
+        // row locks on `request_intent(id)` strictly serialize the two paths:
+        //   - sweep wins lock -> state='expired' -> markDispatchBoundaryCrossed returns false (0 sends)
+        //   - mark wins lock  -> sets dispatch_boundary_crossed_at -> sweep RETURNING sees non-null -> tombstone upserted
+        const expiredRows = await tx.$queryRaw<
+          Array<{ dispatch_boundary_crossed_at: Date | null }>
+        >`
+          UPDATE request_intent
+             SET state = 'expired',
+                 completed_at = now()
+           WHERE id = ${intent.id}
+             AND state = 'held'
+          RETURNING dispatch_boundary_crossed_at
+        `;
+        if (expiredRows.length !== 1) return false;
         // C312 (F2a/F2b) — if this intent crossed the physical-send boundary on
         // the Gateway durable-settlement lane, materialize (or preserve) a
         // durable dispatch-uncertain tombstone BEFORE releasing the monetary
         // hold so customer credit is freed without reopening reclaimIntent.
-        if (intent.dispatchBoundaryCrossedAt != null) {
+        if (expiredRows[0].dispatch_boundary_crossed_at != null) {
           await tx.dispatchUncertainTombstone.upsert({
             where: {
               apiKeyId_intentKey: { apiKeyId: intent.apiKeyId, intentKey: intent.intentKey },

@@ -1413,13 +1413,29 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
     };
 
     if (gatewayDurableSettlement && intent && this.billing) {
+      let marked = false;
       try {
-        await this.billing.markDispatchBoundaryCrossed(intent);
+        marked = await this.billing.markDispatchBoundaryCrossed(intent);
       } catch (err) {
         // Pre-dispatch DB failure before calling any connector: zero upstream
         // send happened, so release the reservation cleanly for retry.
         await this.releaseIntent(intent);
         throw err;
+      }
+      if (!marked) {
+        // C312 M1 — intent lost its active `'held'` state (e.g., swept/expired
+        // or released concurrently) before crossing the physical-send boundary.
+        // Fail closed BEFORE calling any connector so zero upstream send occurs.
+        this.logger.warn(
+          `C312 M1 billing: intent ${intent.id} lost active hold before dispatch boundary ` +
+            `(connector=${connectorName}, model=${request.model || 'unknown'}); aborting pre-dispatch.`,
+        );
+        return this.gateErrorResponse(
+          connectorName,
+          request.model || 'unknown',
+          'idempotency_conflict',
+          'Request intent lost its active hold before provider dispatch; zero upstream send occurred.',
+        );
       }
     }
 
@@ -2072,7 +2088,7 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
         }
 
         if (intent) {
-          await this.billing.settleIntentInTx(tx, {
+          const settled = await this.billing.settleIntentInTx(tx, {
             intent,
             amountUsd: customerChargeUsd,
             requestId: created.id,
@@ -2081,6 +2097,18 @@ export class ConnectorsService implements OnModuleInit, OnModuleDestroy {
             response,
             reason,
           });
+          if (!settled && gatewayDurableSettlement) {
+            // C312 M3 — the intent was no longer in `'held'` state (for example,
+            // `sweepExpiredIntents` expired the hold while a slow upstream call
+            // was still in flight). Throw inside `$transaction` so the `Request`
+            // row rolls back, `request_settled` is NOT logged, and the catch
+            // block below fences with a tombstone + throws
+            // `GatewaySettlementUncertainError` (HTTP 503 SETTLEMENT_UNCERTAIN)
+            // rather than returning HTTP 201 success with zero ledger charge.
+            throw new Error(
+              `intent ${intent.id} could not be settled in transaction (no longer held)`,
+            );
+          }
           return;
         }
 

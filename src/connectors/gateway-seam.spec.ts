@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { Prisma } from '@prisma/client';
 import type { Queue } from 'bullmq';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
@@ -19,6 +19,7 @@ import { OutputGuardMiddleware } from './output-guard/output-guard.middleware';
 import type { CatalogRepositoryLike } from './catalog.repository';
 import type { ModalityCatalogService } from './modality-catalog.service';
 import { BillingService, type RequestIntentHandle } from '../billing/billing.service';
+import { intentPayloadFingerprint } from '../billing/intent';
 
 interface StoredIntent {
   id: string;
@@ -81,7 +82,21 @@ function createInMemoryPrisma(options?: {
         heldUsd: heldByApiKey.get(where.apiKeyId) ?? new Prisma.Decimal(0),
       })),
     },
-    $queryRaw: vi.fn(async () => [{ balance_usd: new Prisma.Decimal(100) }]),
+    $queryRaw: vi.fn(async (strings?: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = Array.isArray(strings) ? strings.join('?') : String(strings ?? '');
+      if (
+        sql.includes('UPDATE request_intent') &&
+        sql.includes('RETURNING dispatch_boundary_crossed_at')
+      ) {
+        const id = String(values[0]);
+        const row = intentsById.get(id);
+        if (!row || row.state !== 'held') return [];
+        row.state = 'expired';
+        row.completedAt = new Date();
+        return [{ dispatch_boundary_crossed_at: row.dispatchBoundaryCrossedAt }];
+      }
+      return [{ balance_usd: new Prisma.Decimal(100) }];
+    }),
     $executeRaw: vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const sql = Array.isArray(strings) ? strings.join('?') : String(strings);
       if (sql.includes('held_usd = held_usd +')) {
@@ -1145,6 +1160,205 @@ describe('C310 Gateway seam — public DTO parsing, single-attempt clamp, and du
       );
       expect(retried.status).toBe('success');
       expect(retried.result).toBe('succeeded on clean retry');
+      expect(synth.physicalSendCount).toBe(1);
+    });
+  });
+
+  describe('5. C312 M1/M2/M3 concurrency & settlement guards', () => {
+    it('M1: fails closed before connector dispatch when markDispatchBoundaryCrossed returns false (zero upstream sends)', async () => {
+      const store = createInMemoryPrisma();
+      const billing = new BillingService(store.prisma);
+      const service = buildService(store.prisma, billing);
+
+      const synth = makeSyntheticConnector(async () => ({
+        id: 'should-never-send',
+        connector: 'synthetic-gw',
+        model: 'synth-free',
+        result: 'must not dispatch',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20, costUsd: 0.001 },
+        latencyMs: 5,
+        status: 'success',
+      }));
+      service.register(synth.connector);
+
+      const origMark = billing.markDispatchBoundaryCrossed.bind(billing);
+      vi.spyOn(billing, 'markDispatchBoundaryCrossed').mockImplementationOnce(async (intent) => {
+        // Simulate sweepExpiredIntents winning the row lock before mark runs
+        const row = store.intentsById.get(intent.id)!;
+        row.expiresAt = new Date(Date.now() - 5_000);
+        const swept = await billing.sweepExpiredIntents();
+        expect(swept.swept).toBe(1);
+        return origMark(intent);
+      });
+
+      const res = await service.execute(
+        'synthetic-gw',
+        {
+          prompt: 'm1 swept before dispatch prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'gw-m1-swept-key',
+        },
+        'api-key-m1',
+      );
+
+      expect(synth.physicalSendCount).toBe(0);
+      expect(res.status).toBe('error');
+      expect(res.error?.type).toBe('idempotency_conflict');
+      expect(store.intentsByKey.get('api-key-m1::gw-m1-swept-key')?.state).toBe('expired');
+      expect(
+        store.intentsByKey.get('api-key-m1::gw-m1-swept-key')?.dispatchBoundaryCrossedAt,
+      ).toBeNull();
+    });
+
+    it('M2: sweepExpiredIntents reads post-lock dispatch_boundary_crossed_at and installs tombstone despite stale findMany snapshot', async () => {
+      const store = createInMemoryPrisma();
+      const billing = new BillingService(store.prisma);
+      const service = buildService(store.prisma, billing);
+
+      const synth = makeSyntheticConnector(async () => ({
+        id: 'should-never-redispatch',
+        connector: 'synthetic-gw',
+        model: 'synth-free',
+        result: 'must not redispatch',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20, costUsd: 0.001 },
+        latencyMs: 5,
+        status: 'success',
+      }));
+      service.register(synth.connector);
+
+      const fingerprint = intentPayloadFingerprint({
+        connector: 'synthetic-gw',
+        prompt: 'm2 unit toctou prompt',
+        model: 'synth-free',
+        gatewaySingleAttempt: true,
+      });
+      const opened = await billing.openIntent({
+        apiKeyId: 'api-key-m2',
+        intentKey: 'gw-m2-toctou-key',
+        clientSupplied: true,
+        payloadFingerprint: fingerprint,
+        holdUsd: '0.500000',
+        ttlMs: 1_000,
+      });
+      expect(opened.outcome).toBe('opened');
+      if (opened.outcome !== 'opened') return;
+
+      const row = store.intentsById.get(opened.intent.id)!;
+      row.expiresAt = new Date(Date.now() - 5_000);
+      store.heldByApiKey.set('api-key-m2', new Prisma.Decimal('0.500000'));
+
+      // Pause sweepExpiredIntents AFTER findMany (dispatchBoundaryCrossedAt=null)
+      // and BEFORE $transaction, then run markDispatchBoundaryCrossed().
+      // `$transaction` is already a vi.fn: spyOn would return the same mock, so the
+      // original must be taken from its implementation, not from the property.
+      const txMock = store.prisma.$transaction as unknown as Mock<(...a: unknown[]) => unknown>;
+      const origTx = txMock.getMockImplementation()!;
+      txMock.mockImplementationOnce((...args: unknown[]) =>
+        billing.markDispatchBoundaryCrossed(opened.intent).then((marked) => {
+          expect(marked).toBe(true);
+          return origTx(...args);
+        }),
+      );
+
+      const sweep = await billing.sweepExpiredIntents();
+      expect(sweep.swept).toBe(1);
+      expect(store.heldByApiKey.get('api-key-m2')?.toString()).toBe('0');
+      expect(store.tombstonesByKey.get('api-key-m2::gw-m2-toctou-key')?.stage).toBe(
+        'expired_after_dispatch',
+      );
+
+      // Tombstone survives purgeSettledIntents and fences repeat with zero dispatch
+      row.createdAt = new Date(Date.now() - 86_400_000 * 30);
+      expect(await billing.purgeSettledIntents(1_000)).toBe(1);
+      expect(store.intentsByKey.has('api-key-m2::gw-m2-toctou-key')).toBe(false);
+
+      const repeat = await service.execute(
+        'synthetic-gw',
+        {
+          prompt: 'm2 unit toctou prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'gw-m2-toctou-key',
+        },
+        'api-key-m2',
+      );
+      expect(repeat.status).toBe('error');
+      expect(repeat.error?.type).toBe('dispatch_uncertain');
+      expect(synth.physicalSendCount).toBe(0);
+    });
+
+    it('M3: fails closed with GatewaySettlementUncertainError and suppresses request_settled when intent expires mid-flight', async () => {
+      const store = createInMemoryPrisma();
+      const billing = new BillingService(store.prisma);
+      const service = buildService(store.prisma, billing);
+      const logSpy = vi.spyOn(
+        (service as unknown as { logger: { log: (entry: unknown) => void } }).logger,
+        'log',
+      );
+
+      const synth = makeSyntheticConnector(async () => {
+        // Simulate slow upstream exceeding BILLING_HOLD_TTL_MS: sweeper expires
+        // the held intent (and installs tombstone via M2) before persistAndSettle.
+        const stored = store.intentsByKey.get('api-key-m3::gw-m3-slow-key')!;
+        stored.expiresAt = new Date(Date.now() - 10_000);
+        const swept = await billing.sweepExpiredIntents();
+        expect(swept.swept).toBe(1);
+        return {
+          id: 'ok-slow-upstream',
+          connector: 'synthetic-gw',
+          model: 'synth-free',
+          result: 'slow answer after hold expired',
+          usage: { inputTokens: 80, outputTokens: 40, totalTokens: 120, costUsd: 0.004 },
+          latencyMs: 65_000,
+          status: 'success',
+        };
+      });
+      service.register(synth.connector);
+
+      await expect(
+        service.execute(
+          'synthetic-gw',
+          {
+            prompt: 'm3 slow upstream prompt',
+            model: 'synth-free',
+            gatewaySingleAttempt: true,
+            idempotencyKey: 'gw-m3-slow-key',
+          },
+          'api-key-m3',
+        ),
+      ).rejects.toSatisfy((err: unknown) => {
+        expect(err).toBeInstanceOf(GatewaySettlementUncertainError);
+        const e = err as GatewaySettlementUncertainError;
+        expect(e.code).toBe('SETTLEMENT_UNCERTAIN');
+        expect(e.getStatus()).toBe(503);
+        return true;
+      });
+
+      const settledLogs = logSpy.mock.calls.filter(
+        ([entry]) =>
+          typeof entry === 'object' &&
+          entry !== null &&
+          (entry as { msg?: unknown }).msg === 'request_settled',
+      );
+      expect(settledLogs).toHaveLength(0);
+      expect(store.prisma.creditsLedger.create).not.toHaveBeenCalled();
+      expect(store.tombstonesByKey.get('api-key-m3::gw-m3-slow-key')?.stage).toBe(
+        'expired_after_dispatch',
+      );
+
+      const repeat = await service.execute(
+        'synthetic-gw',
+        {
+          prompt: 'm3 slow upstream prompt',
+          model: 'synth-free',
+          gatewaySingleAttempt: true,
+          idempotencyKey: 'gw-m3-slow-key',
+        },
+        'api-key-m3',
+      );
+      expect(repeat.status).toBe('error');
+      expect(repeat.error?.type).toBe('dispatch_uncertain');
       expect(synth.physicalSendCount).toBe(1);
     });
   });
