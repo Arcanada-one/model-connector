@@ -104,6 +104,13 @@ def main(argv):
     check("END in a quoted identifier is fine", sqlm.forbidden('SELECT 1 AS "x;END";') is None)
     check("unterminated dollar body is refused", refused(lambda: sqlm.forbidden("DO $a$ BEGIN")) is not None)
     check("$1-style text is not a dollar quote", sqlm.forbidden("SELECT format('%s', 1) AS a$1;") is None)
+    for text in ["SELECT 1 AS a$$b$; COMMIT; SELECT 2 AS c$$b$;",
+                 "SELECT 1 AS x$e'\\'; COMMIT; SELECT 2 --'\n;",
+                 "SELECT 1 AS a\u2014$$b$; COMMIT; SELECT 2 AS c$$b$;",
+                 "SELECT 1 AS x\u00e9'\\'; COMMIT; SELECT 2 --'\n;",
+                 "SELECT 1 AS \u00e9$e'\\'; COMMIT; SELECT 2 --'\n;",
+                 "CREATE DOMAIN x$e AS text; SELECT x$e'\\'; COMMIT; SELECT 2 --'\n;"]:
+        check(f"identifier-character bypass refused: {text[:28]!r}", sqlm.forbidden(text) is not None)
     if len(argv) == 4:
         real = Path(argv[0]).read_bytes()
         check("real migration file hashes to the given sha256", hashlib.sha256(real).hexdigest() == argv[1])
@@ -132,6 +139,11 @@ def main(argv):
         check("server refuses COMMIT in a CALLed procedure within the broker transaction",
               rc != 0 and db.q("SELECT v FROM t") == "old")
 
+        for text in ["SELECT 1 AS a$$b$; COMMIT; SELECT 2 AS c$$b$;", "CREATE DOMAIN x$e AS text; SELECT x$e'\\'; COMMIT; SELECT 2 --'\n;"]:
+            rc, out = db.run_sql("", "mig", ("BEGIN;\nUPDATE t SET v='probe';\n" + text + "\nROLLBACK;\n").encode())
+            committed = db.q("SELECT v FROM t") == "probe"
+            db.q("UPDATE t SET v='old'")
+            check(f"server reads the bypass text as COMMIT (so refusing it matters): {text[:20]!r}", committed)
         state = tmp / "state"
         reg = registry(tmp, {"m1": entry(MIG)})
         kw = dict(registry=reg, state=state, db=db, require_root=False)

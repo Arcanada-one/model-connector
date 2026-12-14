@@ -63,7 +63,29 @@ def code_outside_literals(text: str) -> str:
     out, i, n = [], 0, len(text)
     while i < n:
         c = text[i]
-        if text.startswith("--", i):
+        if c.isalpha() or c == "_" or ord(c) > 127:
+            # an identifier or key word is one token: letters, digits, _, $ and any non-ASCII character continue it,
+            # so text such as a$$b$ or x$e'...' never starts a dollar quote or an E string in the middle of a word
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_$" or ord(text[j]) > 127):
+                j += 1
+            word = text[i:j]
+            if word in ("E", "e") and j < n and text[j] == "'":
+                k = j + 1
+                while True:
+                    if k >= n:
+                        raise Refused("unterminated string literal")
+                    if text[k] == "\\":
+                        k += 2; continue
+                    if text[k] == "'":
+                        if k + 1 < n and text[k + 1] == "'":
+                            k += 2; continue
+                        break
+                    k += 1
+                out.append(" " * (k + 1 - i)); i = k + 1
+            else:
+                out.append(word); i = j
+        elif text.startswith("--", i):
             j = text.find("\n", i)
             j = n if j < 0 else j
             out.append(" " * (j - i)); i = j
@@ -80,13 +102,10 @@ def code_outside_literals(text: str) -> str:
                 raise Refused("unterminated block comment")
             out.append(" " * (j - i)); i = j
         elif c == "'":
-            esc = i > 0 and text[i - 1] in "eE" and (i < 2 or not (text[i - 2].isalnum() or text[i - 2] == "_"))
             j = i + 1
             while True:
                 if j >= n:
                     raise Refused("unterminated string literal")
-                if esc and text[j] == "\\":
-                    j += 2; continue
                 if text[j] == "'":
                     if j + 1 < n and text[j + 1] == "'":
                         j += 2; continue
@@ -98,7 +117,7 @@ def code_outside_literals(text: str) -> str:
             if j < 0:
                 raise Refused("unterminated quoted identifier")
             out.append(" " * (j + 1 - i)); i = j + 1
-        elif c == "$" and not (i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")) and DOLLAR_TAG.match(text, i):
+        elif c == "$" and DOLLAR_TAG.match(text, i):
             tag = DOLLAR_TAG.match(text, i).group(0)
             j = text.find(tag, i + len(tag))
             if j < 0:
