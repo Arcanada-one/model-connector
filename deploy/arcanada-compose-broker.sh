@@ -157,6 +157,10 @@ declare -rA REPOS=(
   # Pages Arcana (PA-08): public repository (deliberately no AUTH row); builds
   # locally with BUILD_SHA and binds dual loopback origins (3810 API, 3811 renderer).
   [pages-arcana]='https://github.com/Arcanada-one/pages-arcana.git'
+  # Custodium Arcana production MCP gateway (custodium.arcanada.ai, Pax-Arcana 9fedaec5 M2): public repository,
+  # deliberately no AUTH and no ENVFILE row. It reads digest-only tokens and a default-deny policy from root-owned
+  # files bind-mounted read-only by its compose file; it builds locally with BUILD_SHA and binds 127.0.0.1:8796.
+  [custodium-arcana]='https://github.com/Arcanada-one/custodium-arcana.git'
 )
 declare -rA COMPOSE=(
   # INFRA-0417: model-connector's OWN stack, not the whisper side-stack. The
@@ -182,6 +186,7 @@ declare -rA COMPOSE=(
   [agent-mailbox]='docker-compose.yml'
   [talomnia-backend]='docker-compose.prod.yml'
   [pages-arcana]='docker-compose.prod.yml'
+  [custodium-arcana]='docker-compose.prod.yml'
 )
 # Private repositories whose fetch needs a credential on stdin.
 declare -rA AUTH=(
@@ -259,6 +264,7 @@ declare -rA PROJECT=(
   [agent-mailbox]='agent-mailbox'
   [talomnia-backend]='talomnia-backend'
   [pages-arcana]='pages-arcana'
+  [custodium-arcana]='custodium-arcana'
 )
 # Root-owned environment file. A bare name resolves under ENV_ROOT; an absolute
 # path is used as given, so a service whose env is already root-owned somewhere
@@ -349,6 +355,7 @@ declare -rA BUILDSHA=(
   [document-conversion]='yes'
   [kc-corpus-scrutator]='yes'
   [pages-arcana]='yes'
+  [custodium-arcana]='yes'
 )
 # Services whose compose file interpolates IMAGE_TAG to select a PRE-BUILT
 # image from a registry. The broker supplies it from its own checkout HEAD, so
@@ -391,6 +398,8 @@ declare -rA CONTAINER=(
   [talomnia-backend]='talomnia-backend-talomnia-backend-1'
   # Pinned container_name in docker-compose.prod.yml
   [pages-arcana]='pages-arcana'
+  # Pinned container_name in docker-compose.prod.yml
+  [custodium-arcana]='custodium-arcana'
 )
 declare -rA MAXAGE=(
   [opsbot]='300'
@@ -405,6 +414,7 @@ declare -rA MAXAGE=(
   [kc-corpus-scrutator]='600'
   [talomnia-backend]='600'
   [pages-arcana]='600'
+  [custodium-arcana]='600'
 )
 # Fixed argv for the module-load smoke check. Compiled in, so the word
 # splitting below is on a constant, not on caller input.
