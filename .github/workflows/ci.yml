@@ -249,6 +249,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_prime_candidate_receiving.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/tests/test_bench_monetary_manifest.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_bench_account_receiving.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -B -I deploy/arcanada-sql-migrate.test.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_bench_receiving_package.py
           bash -n deploy/deploy.sh deploy/deploy.test.sh
           bash deploy/deploy.test.sh
