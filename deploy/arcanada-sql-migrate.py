@@ -290,6 +290,7 @@ def run(mid: str, mode: str, sql: bytes, *, registry: Path = REGISTRY, state: Pa
             dest = state / "dumps" / f"{mid}--{stamp()}.dump"
             if db.dump(entry["container"], entry["database"], entry["dump_tables"], dest) != 0 or dest.stat().st_size == 0:
                 raise Refused("pg_dump before apply failed; nothing was run")
+            os.chmod(dest, 0o600)  # whatever created the file, a dump of production rows is root-only
             dump_path, dump_sha = str(dest), hashlib.sha256(dest.read_bytes()).hexdigest()
         rpath = state / "receipts" / f"{mid}--{mode}--{stamp()}.json"
         base = {"schema": "arcanada.sql-migrate.receipt/1", "migration_id": mid, "repo": entry["repo"],
