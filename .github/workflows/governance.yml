@@ -18,6 +18,7 @@ jobs:
     name: governance-diff-guard
     # Datarim fork deny: refuse untrusted fork PR code on org self-hosted runners.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [ci-nodocker]
+    # B1 T2-A (DEVIL-Arcana 13236): public repo, so not the private arcana-prd runners.
+    runs-on: [self-hosted, Linux, X64, arcana-ci-general-host]
     steps:
       - uses: Arcanada-one/shared-workflows/.github/actions/governance-diff-guard@e08282c9e0f2de32d94c1850918fa87e250bd80a

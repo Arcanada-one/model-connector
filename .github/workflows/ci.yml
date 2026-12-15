@@ -27,7 +27,7 @@ jobs:
     # Main pre-deploy checks retain deploy-gate; Docker e2e retains ci-general.
     # Datarim fork deny: refuse untrusted fork PR code on org self-hosted runners.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && fromJSON('["deploy-gate"]') || fromJSON('["ci-nodocker"]') }}
+    runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && fromJSON('["deploy-gate"]') || fromJSON('["self-hosted","Linux","X64","arcana-ci-general-host"]') }}
     outputs:
       docker_e2e_required: ${{ steps.docker_e2e_filter.outputs.required }}
       deploy_changed: ${{ steps.deploy_filter.outputs.changed }}
@@ -210,7 +210,8 @@ jobs:
     # C293: split the ~111s broker-contract suite out of lint-and-test so it runs
     # in parallel on every push/PR without blocking deploy unless deploy/** changes.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [ci-nodocker]
+    # B1 T2-A (DEVIL-Arcana 13236): public repo, so not the private arcana-prd runners.
+    runs-on: [self-hosted, Linux, X64, arcana-ci-general-host]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
