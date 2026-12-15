@@ -1865,6 +1865,13 @@ main() {
       *) die 'Billing requires its protected atomic transaction' ;;
     esac
   fi
+  # B1 Check (2): custodium-arcana allows only deploy/status verbs; logs, inspect/freshness, smoke, env-get refused.
+  if [[ "$svc" == custodium-arcana ]]; then
+    case "$action" in
+      sync|build|up|ps) ;;
+      *) die 'custodium-arcana allows only sync, build, up and ps' ;;
+    esac
+  fi
   case "$action" in
     atomic-check|atomic-deploy|atomic-recover)
                   [[ "$svc" == billing-arcana && $# -eq 1 ]] || die 'Billing transaction takes one fixed argument'

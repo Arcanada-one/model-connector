@@ -770,6 +770,22 @@ expect_fail kc_corpus_registry_login_refused kc-corpus-scrutator registry-login 
 expect_message kc_corpus_registry_login_refused \
   'kc-corpus-scrutator allows only sync, build, up, ps, logs and freshness'
 expect_fail kc_corpus_kc_verbs_refused kc-corpus-scrutator kc-upgrade "$kcc_head"
+# B1 Check (2): custodium-arcana allows only sync, build, up and ps; logs, freshness, smoke, env-get and all other verbs refused.
+for action in logs freshness smoke env-get pull migrate tag-rotate tag-release image-id \
+              verify rollback promote prune run-deploy aggregate-readback registry-logout; do
+  expect_fail "custodium_arcana_${action}_refused" custodium-arcana "$action"
+  expect_message "custodium_arcana_${action}_refused" \
+    'custodium-arcana allows only sync, build, up and ps'
+done
+expect_fail custodium_arcana_logs_with_count_refused custodium-arcana logs 100
+expect_message custodium_arcana_logs_with_count_refused \
+  'custodium-arcana allows only sync, build, up and ps'
+expect_fail custodium_arcana_env_get_with_key_refused custodium-arcana env-get CUSTODIUM_TOKEN
+expect_message custodium_arcana_env_get_with_key_refused \
+  'custodium-arcana allows only sync, build, up and ps'
+expect_fail custodium_arcana_registry_login_refused custodium-arcana registry-login Arcanada
+expect_message custodium_arcana_registry_login_refused \
+  'custodium-arcana allows only sync, build, up and ps'
 # The Knowledge Contract project and the shared instance keep their own actions untouched.
 expect_fail kc_verbs_still_scoped_to_kc_project model-connector kc-upgrade "$kcc_head"
 : >"$fake_docker_log"
