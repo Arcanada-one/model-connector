@@ -4,7 +4,7 @@
  *
  * Requires:
  *   - Local Postgres on localhost:5434 (mc-dev-postgres container)
- *   - Local Redis on localhost:26379 (aether-redis container)
+ *   - Local Redis on localhost:26379 (local dev redis container)
  *   - Integration API key seeded in DB (INTEGRATION_API_KEY env)
  *
  * Note on Vertex billing (GD-2):
