@@ -583,4 +583,81 @@ describe('OpenRouterConnector', () => {
       expect(status.healthy).toBe(true);
     });
   });
+  describe('429 retryAfter hint', () => {
+    const NOW = 1_800_000_000_000;
+    const parse = (status: number, h: Record<string, string>) =>
+      (
+        connector as unknown as {
+          parseHttpError(s: number, t: string, h: Headers): { type: string; retryAfter?: number };
+        }
+      ).parseHttpError(status, '{"error":"limit"}', new Headers(h));
+
+    beforeEach(() => {
+      vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    });
+
+    it('Remaining 0 + future Reset (epoch ms) -> reset - now', () => {
+      const r = parse(429, {
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(NOW + 12_345),
+      });
+      expect(r.type).toBe('rate_limited');
+      expect(r.retryAfter).toBe(12_345);
+    });
+
+    it('Reset in the past or equal to now -> no hint', () => {
+      expect(
+        parse(429, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(NOW - 1) })
+          .retryAfter,
+      ).toBeUndefined();
+      expect(
+        parse(429, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(NOW) }).retryAfter,
+      ).toBeUndefined();
+    });
+
+    it('Remaining > 0 -> no hint', () => {
+      expect(
+        parse(429, { 'x-ratelimit-remaining': '5', 'x-ratelimit-reset': String(NOW + 5_000) })
+          .retryAfter,
+      ).toBeUndefined();
+    });
+
+    it('missing / garbage headers -> no hint, never 0', () => {
+      expect(parse(429, {}).retryAfter).toBeUndefined();
+      expect(
+        parse(429, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': 'abc' }).retryAfter,
+      ).toBeUndefined();
+      expect(parse(429, { 'x-ratelimit-remaining': '0' }).retryAfter).toBeUndefined();
+      expect(parse(429, { 'retry-after': '0' }).retryAfter).toBeUndefined();
+      expect(parse(429, { 'retry-after': 'xyz' }).retryAfter).toBeUndefined();
+    });
+
+    it('Retry-After (seconds) takes precedence over Reset', () => {
+      const r = parse(429, {
+        'retry-after': '7',
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(NOW + 60_000),
+      });
+      expect(r.retryAfter).toBe(7_000);
+    });
+
+    it('invalid Retry-After falls back to Reset', () => {
+      const r = parse(429, {
+        'retry-after': '0',
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(NOW + 3_000),
+      });
+      expect(r.retryAfter).toBe(3_000);
+    });
+
+    it('non-429 is unaffected', () => {
+      const r = parse(500, {
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(NOW + 3_000),
+        'retry-after': '9',
+      });
+      expect(r.retryAfter).toBeUndefined();
+      expect(r.type).toBe('server_error');
+    });
+  });
 });

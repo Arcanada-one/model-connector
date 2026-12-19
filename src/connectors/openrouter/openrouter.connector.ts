@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { BaseApiConnector, ParsedApiOutput } from '../base-api.connector';
+import { BaseApiConnector, ParsedApiOutput, ParsedHttpError } from '../base-api.connector';
 import {
   CatalogRefreshResult,
   classifyErrorAction,
@@ -220,6 +220,35 @@ export class OpenRouterConnector extends BaseApiConnector {
       };
     }
     return super.execute(request);
+  }
+
+  /**
+   * 429 retry hint. Precedence: positive `Retry-After` (SECONDS, RFC 9110) first;
+   * else `X-RateLimit-Remaining: 0` + `X-RateLimit-Reset` (OpenRouter: epoch
+   * MILLISECONDS) → `reset - now`. Anything missing, non-finite or `<= 0` leaves
+   * `retryAfter` unset — a rate limit never means "retry in 0 ms".
+   * Value is ms; the base class renders both wire fields via `retryAfterFields`.
+   */
+  protected parseHttpError(status: number, text: string, headers: Headers): ParsedHttpError {
+    const parsed = super.parseHttpError(status, text, headers);
+    if (status !== 429) return parsed;
+    const num = (name: string): number | undefined => {
+      const raw = headers?.get?.(name);
+      if (raw === null || raw === undefined || raw.trim() === '') return undefined;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const retrySeconds = num('retry-after');
+    if (retrySeconds !== undefined && retrySeconds > 0) {
+      return { ...parsed, retryAfter: retrySeconds * 1_000 };
+    }
+    const remaining = num('x-ratelimit-remaining');
+    const resetMs = num('x-ratelimit-reset');
+    if (remaining === 0 && resetMs !== undefined) {
+      const delta = resetMs - Date.now();
+      if (delta > 0) return { ...parsed, retryAfter: delta };
+    }
+    return parsed;
   }
 
   protected getBaseUrl(): string {
