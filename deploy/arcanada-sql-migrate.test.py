@@ -19,7 +19,8 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("sqlm", HERE / "arcanada-sql-migrate.py")
 sqlm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sqlm)
-PGBIN = Path(os.environ.get("PGBIN", "/usr/lib/postgresql/16/bin"))
+# No server by default: the server checks print NOT_MEASURED unless the caller names PGBIN.
+PGBIN = Path(os.environ.get("PGBIN", "/nonexistent"))
 FAILS = []
 
 

@@ -148,7 +148,7 @@ class WorkflowContract(unittest.TestCase):
         docker_text = docker_job.group(1)
         self.assertIn("docker buildx build --target build --load", docker_text)
         self.assertIn("docker buildx build --load --build-arg MC_BUILD_SHA", docker_text)
-        self.assertIn("name: Smoke tests", docker_text)
+        self.assertIn("name: Database tests of this job", docker_text)
 
 
 if __name__ == "__main__":

@@ -92,6 +92,15 @@ jobs:
       - name: Docker e2e concurrency contract
         run: PYTHONDONTWRITEBYTECODE=1 python3 -B dev-tools/docker-e2e-concurrency-contract.test.py
 
+      # One PostgreSQL only: CI starts no database server. The tests
+      # that needed one are named in every run as NOT_MEASURED; the next step fails when
+      # a workflow starts a server again.
+      - name: Database tests NOT_MEASURED (no PostgreSQL in CI)
+        run: python3 -B dev-tools/ci-database-not-measured.py
+
+      - name: CI starts no database server
+        run: python3 -B dev-tools/ci-no-database.test.py && python3 -B dev-tools/ci-no-database.py
+
       - name: Dockerfile Cursor CLI pin contract
         run: PYTHONDONTWRITEBYTECODE=1 python3 -B dev-tools/dockerfile-cursor-cli-pin.test.py
 
@@ -244,13 +253,16 @@ jobs:
           bash deploy/arcanada-compose-broker.test.sh
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/test_billing_transaction.py
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/test_billing_installer.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_database_auth_relay.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_broker_migrate_relay.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_prime_native_capture.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_prime_first_install.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_broker_caller_environment.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_prime_candidate_receiving.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/tests/test_bench_monetary_manifest.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_bench_account_receiving.py
-          PYTHONDONTWRITEBYTECODE=1 python3 -B -I deploy/arcanada-sql-migrate.test.py
+          # Server checks off: NOT_MEASURED. Without this the test starts its own PostgreSQL.
+          PGBIN=/nonexistent/no-postgresql-in-ci python3 -B -I deploy/arcanada-sql-migrate.test.py
           PYTHONDONTWRITEBYTECODE=1 python3 -B deploy/test_bench_receiving_package.py
           bash -n deploy/deploy.sh deploy/deploy.test.sh
           bash deploy/deploy.test.sh
@@ -260,6 +272,7 @@ jobs:
           bash deploy/compose-network.test.sh
 
   docker-e2e:
+    name: docker-e2e (image build only; database tests NOT_MEASURED)
     # Skipped only when a same-repository PR changes Docker-ignored files alone.
     # Missing output, unknown event, fork, or source-read failure keeps the job enabled.
     # Datarim fork deny: refuse untrusted fork PR code on org self-hosted runners.
@@ -276,31 +289,6 @@ jobs:
     concurrency:
       group: docker-e2e-arcana-prod-${{ github.run_id }}-${{ github.run_attempt }}
       cancel-in-progress: false
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: test
-          POSTGRES_PASSWORD: test
-          POSTGRES_DB: connector_test
-        ports:
-          - 5432/tcp
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-          --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid
-      redis:
-        image: redis:7
-        ports:
-          - 6379/tcp
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-          --tmpfs /data:rw,noexec,nosuid
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -326,13 +314,6 @@ jobs:
           echo "b9-probe corepack=$(command -v corepack || echo absent) node=$(command -v node || echo absent) python3=$(command -v python3 || echo absent)"
           exit 0
 
-      - name: Export ephemeral service host ports
-        run: |
-          set -euo pipefail
-          # job.services.*.ports is the mapped host port for ephemeral publishes.
-          echo "MC_E2E_PG_PORT=${{ job.services.postgres.ports['5432'] }}" >> "$GITHUB_ENV"
-          echo "MC_E2E_REDIS_PORT=${{ job.services.redis.ports['6379'] }}" >> "$GITHUB_ENV"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
 
@@ -353,124 +334,8 @@ jobs:
           docker run --rm --network=none --read-only --entrypoint python3 \
             "model-connector-e2e:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" -B /app/deploy/bench-receiving-package.py verify "$GITHUB_SHA"
 
-      - name: Create DB schema
-        run: |
-          docker run --rm --network=host \
-            -e DATABASE_URL="postgresql://test:test@localhost:${MC_E2E_PG_PORT}/connector_test" \
-            "model-connector-e2e:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" npx prisma migrate deploy
-
-      - name: Verify first-dispatch PostgreSQL invariants
-        run: |
-          docker run --rm --network=host --entrypoint node \
-            -e DATABASE_URL="postgresql://test:test@localhost:${MC_E2E_PG_PORT}/connector_test" \
-            -v "$PWD/dev-tools/first-dispatch-observation-db-contract.mjs:/app/first-dispatch-observation-db-contract.mjs:ro" \
-            "model-connector-e2e:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" /app/first-dispatch-observation-db-contract.mjs
-
-      - name: Six rate-limit assertions against disposable stores
-        run: |
-          set -euo pipefail
-          name="mc-rate-limit-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          cleanup() {
-            # Only this run's disposable test container, never a service or runner.
-            timeout --kill-after=5s 15s docker rm -f "$name" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          # shellcheck disable=SC2016 # The single-quoted script expands inside the container.
-          timeout --kill-after=5s 90s docker run --rm --init --name "$name" --network=host \
-            --user "$(id -u):$(id -g)" \
-            --entrypoint sh \
-            -e HOME=/tmp \
-            -e NODE_ENV=test \
-            -e CI=1 \
-            -e DATABASE_URL="postgresql://test:test@localhost:${MC_E2E_PG_PORT}/connector_test" \
-            -e REDIS_HOST=127.0.0.1 \
-            -e REDIS_PORT="${MC_E2E_REDIS_PORT}" \
-            -e REDIS_PREFIX="mc-rate-limit-ci:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:" \
-            "model-connector-rate-limit-test:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" -ec '
-              for file in .env .env.local .env.integration .env.integration.local; do
-                { test ! -e "$file" && test ! -L "$file"; } || { echo "Unexpected dotenv override in test image" >&2; exit 1; }
-              done
-              node node_modules/vitest/vitest.mjs run src/auth/rate-limit.integration.spec.ts \
-                --config vitest.integration.config.ts --mode integration --no-cache \
-                --reporter=json --outputFile=/tmp/mc-rate-limit-result.json
-              node dev-tools/rate-limit-ci-report.mjs /tmp/mc-rate-limit-result.json
-            '
-
-      - name: Start container
-        run: |
-          set -euo pipefail
-          name="mc-e2e-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          # Ephemeral host listen port: --network=host would collide on fixed 3900.
-          app_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1]); s.close()')"
-          echo "MC_E2E_NAME=${name}" >> "$GITHUB_ENV"
-          echo "MC_E2E_APP_PORT=${app_port}" >> "$GITHUB_ENV"
-          docker run -d --name "$name" --network=host \
-            -e DATABASE_URL="postgresql://test:test@localhost:${MC_E2E_PG_PORT}/connector_test" \
-            -e REDIS_HOST=localhost \
-            -e REDIS_PORT="${MC_E2E_REDIS_PORT}" \
-            -e NODE_ENV=test \
-            -e PORT="${app_port}" \
-            -e STT_PROVIDER_GROQ_ENABLED=false \
-            "model-connector-e2e:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          # STT_PROVIDER_GROQ_ENABLED defaults true (env.schema), which makes the
-          # boot-time env validation require STT_GROQ_API_KEY. The e2e harness does
-          # not exercise STT and injects no provider key, so disable the Groq STT
-          # provider here. Prod is unaffected (its .env supplies GROQ_API_KEY).
-
-      - name: Wait for healthy
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 30); do
-            if curl -fsS "http://localhost:${MC_E2E_APP_PORT}/health" > /dev/null 2>&1; then
-              echo "Health check passed on attempt $i (port ${MC_E2E_APP_PORT})"
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "Health check failed after 60s"
-          docker logs "${MC_E2E_NAME}"
-          exit 1
-
-      - name: Smoke tests
-        run: |
-          set -euo pipefail
-          base="http://localhost:${MC_E2E_APP_PORT}"
-          echo "=== GET /health ==="
-          curl -fsS "${base}/health" | jq .
-
-          echo "=== GET /health/ready ==="
-          READY_HTTP=$(curl -sS -o /tmp/mc-health-ready.json -w '%{http_code}' "${base}/health/ready")
-          jq . /tmp/mc-health-ready.json
-          if [ "$READY_HTTP" = "200" ]; then
-            jq -e '(.status == "ok" or .status == "degraded") and .checks.database == "ok"' /tmp/mc-health-ready.json > /dev/null
-          elif [ "$READY_HTTP" = "503" ]; then
-            jq -e '.status == "error" and .checks.database == "ok" and any(.providers[]; .connector == "deepseek" and (.state == "missing" or .state == "rejected"))' /tmp/mc-health-ready.json > /dev/null
-          else
-            echo "Unexpected /health/ready HTTP $READY_HTTP"
-            exit 1
-          fi
-
-          echo "=== POST /execute without auth → expect 401 ==="
-          STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${base}/execute" \
-            -H 'Content-Type: application/json' \
-            -d '{"connector":"claude-code","prompt":"test"}')
-          if [ "$STATUS" != "401" ]; then
-            echo "Expected 401, got $STATUS"
-            exit 1
-          fi
-          echo "Auth guard OK: 401"
-
-          echo "=== GET /connectors → expect 401 ==="
-          STATUS=$(curl -s -o /dev/null -w '%{http_code}' "${base}/connectors")
-          if [ "$STATUS" != "401" ]; then
-            echo "Expected 401, got $STATUS"
-            exit 1
-          fi
-          echo "Connectors guard OK: 401"
-
-      - name: Cleanup
-        if: always()
-        run: docker rm -f "${MC_E2E_NAME:-mc-e2e-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}}" || true
+      - name: Database tests of this job
+        run: echo "::warning title=NOT_MEASURED::image built; no migration, no boot, no /health, no rate-limit test (no PostgreSQL in CI)"
 
       - name: Remove this run's images
         if: always()
@@ -512,7 +377,9 @@ jobs:
   # deploy job below; production cutover by digest remains a later host-gated
   # step (compose-broker has no REGISTRY_AUTH row for model-connector today).
   publish-image:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # CI cannot run the database tests. Publish only the commit whose manual proof is
+    # recorded in the repository variable MC_DB_PROOF_SHA; unset means skipped.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.MC_DB_PROOF_SHA == github.sha
     needs: [lint-and-test, docker-e2e]
     runs-on: [self-hosted, Linux, ci-general]
     permissions:

@@ -18,6 +18,7 @@ class InstallerTests(unittest.TestCase):
         self.source = self.root / 'source'
         self.source.mkdir()
         for name in ['billing-transaction.py', 'prime-first-install.py', 'prime-compose-contract.py',
+                     'database-auth-relay.py',
                      'arcanada-compose-broker.sh', 'arcanada-compose-broker.sudoers']:
             (self.source / name).write_bytes((HERE / name).read_bytes())
         for name in ['usr/local/lib', 'usr/local/sbin', 'etc/sudoers.d']:
@@ -85,6 +86,18 @@ sys.exit(subprocess.call(['/usr/bin/install']+out))
 
     def test_changed_prime_helper_refuses_before_broker_publish(self):
         (self.source / 'prime-first-install.py').write_text('changed synthetic generation')
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.target.read_text(), 'old reviewed broker')
+
+    def test_database_auth_relay_is_published_private_under_the_broker_pin(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        source = (self.source / 'database-auth-relay.py').read_bytes()
+        helper = self.root / 'usr/local/lib/arcanada-compose-broker' / (hashlib.sha256(source).hexdigest() + '.py')
+        self.assertEqual(helper.read_bytes(), source)
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o600)
+
+    def test_changed_database_auth_relay_refuses_before_broker_publish(self):
+        (self.source / 'database-auth-relay.py').write_text('changed synthetic generation')
         self.assertNotEqual(self.invoke().returncode, 0)
         self.assertEqual(self.target.read_text(), 'old reviewed broker')
 

@@ -63,7 +63,9 @@ prime_src="$(dirname "$src")/prime-first-install.py"
 prime_sha="$(sed -n 's/^readonly PRIME_TRANSACTION_SHA=//p' "$src")"
 checker_src="$(dirname "$src")/prime-compose-contract.py"
 checker_sha="$(sed -n "s/^CHECKER_SHA = '\([0-9a-f]*\)'/\1/p" "$prime_src")"
-for entry in "$prime_sha:$prime_src" "$checker_sha:$checker_src"; do
+relay_src="$(dirname "$src")/database-auth-relay.py"
+relay_sha="$(sed -n 's/^readonly MIGRATE_RELAY_SHA=//p' "$src")"
+for entry in "$prime_sha:$prime_src" "$checker_sha:$checker_src" "$relay_sha:$relay_src"; do
   hash="${entry%%:*}"; source_file="${entry#*:}"
   [[ "$hash" =~ ^[0-9a-f]{64}$ && "$(sha256sum "$source_file" | cut -d' ' -f1)" == "$hash" ]] || exit 1
   target="$helper_root/$hash.py"

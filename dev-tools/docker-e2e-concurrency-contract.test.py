@@ -58,29 +58,16 @@ class DockerE2EConcurrencyContract(unittest.TestCase):
         self.assertNotIn("'docker-e2e-arcana-prod'", expression)
         self.assertNotIn('"docker-e2e-arcana-prod"', expression)
 
-    def test_no_fixed_host_ports_for_postgres_or_redis(self) -> None:
-        # Host:container form with a fixed host port collides on the shared
-        # Docker host when two docker-e2e jobs overlap.
-        self.assertNotRegex(self.job, r"(?m)^\s*-\s*15432\s*:\s*5432\s*$")
-        self.assertNotRegex(self.job, r"(?m)^\s*-\s*16379\s*:\s*6379\s*$")
-        self.assertNotIn("localhost:15432", self.job)
-        self.assertNotIn("REDIS_PORT=16379", self.job)
-        # Ephemeral service mapping: publish container port only; host port
-        # comes from job.services.*.ports at runtime.
-        self.assertRegex(self.job, r"(?ms)postgres:.*?ports:\n(?:\s*-\s*.*\n)*?\s*-\s*5432(?:/tcp)?\s*$")
-        self.assertRegex(self.job, r"(?ms)redis:.*?ports:\n(?:\s*-\s*.*\n)*?\s*-\s*6379(?:/tcp)?\s*$")
-        self.assertIn("job.services.postgres.ports", self.job)
-        self.assertIn("job.services.redis.ports", self.job)
+    def test_no_service_containers(self) -> None:
+        # No database server in CI, so no service ports that could collide.
+        self.assertNotRegex(self.job, r"(?m)^    services:")
+        self.assertNotIn("job.services.", self.job)
 
-    def test_e2e_container_name_is_unique_per_run(self) -> None:
-        # Fixed --name mc-e2e collides when two jobs share the Docker host.
-        self.assertNotRegex(self.job, r"""--name\s+mc-e2e(?:\s|\\|$)""")
-        self.assertNotRegex(self.job, r"""docker\s+rm\s+-f\s+mc-e2e(?:\s|\\|$)""")
-        self.assertIn("GITHUB_RUN_ID", self.job)
-        self.assertRegex(
-            self.job,
-            r"mc-e2e-\$\{?GITHUB_RUN_ID\}?-\$\{?GITHUB_RUN_ATTEMPT\}?",
-        )
+    def test_image_tags_are_unique_per_run(self) -> None:
+        tags = re.findall(r'-t "([^"]+)"', self.job)
+        self.assertEqual(len(tags), 2)
+        for tag in tags:
+            self.assertTrue(tag.endswith(":${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"), tag)
 
     def test_app_listen_port_is_not_fixed_3900_on_host_network(self) -> None:
         # --network=host + PORT=3900 collides the same way as fixed DB ports.

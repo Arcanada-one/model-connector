@@ -69,6 +69,7 @@ readonly KC_DIAGNOSTIC_ROOT=/root/kcp17-readiness
 # shellcheck disable=SC2034 # Root installer consumes the broker's sudoers pin.
 readonly BILLING_SUDOERS_SHA=7c4294971e2c45e3e4a802010f730deea1e04c1912bd1911b0643c5e1b5c4d42
 readonly PRIME_TRANSACTION_SHA=cd830c6c69c8d019cd97014f3031fdb40a7f06e16698efb3d643a5472bca2aee
+readonly MIGRATE_RELAY_SHA=8c4d08996e88dee178f8e48e194585936a1e01edc887987f3c4b42d44b058b6b
 readonly BILLING_TRANSACTION_SHA=b2e93bfc4b371323a2eb460e1751b77d8aeb80a3fc6675e6bc995fa718dc11c3
 
 # ---------------------------------------------------------------------------
@@ -1061,20 +1062,30 @@ cmd_logs() {
 # Migrations run as root, because the runner must not hold the credentials that
 # can rewrite the schema and must not be able to substitute the migration files.
 cmd_migrate() {
-  local svc="$1" dir
+  local svc="$1" dir relay parent
   [[ -n "${MIGRATE[$svc]+set}" ]] || die "service has no migration recipe: $svc"
   [[ -n "${ENVFILE[$svc]+set}" ]] || die 'migration requires a root-owned env file'
   require_checkout "$svc"
   dir="$(checkout_dir "$svc")"
   case "${MIGRATE[$svc]}" in
     pnpm-prisma)
+      # The schema engine takes the database URL only as a process argument, which every local account can read in
+      # /proc. The relay holds the password and gives Prisma a URL without one. No fallback to a direct run.
+      # compose-run-prisma below still shows its URL.
+      relay="/usr/local/lib/arcanada-compose-broker/${MIGRATE_RELAY_SHA}.py"
+      for parent in /usr /usr/local /usr/local/lib /usr/local/lib/arcanada-compose-broker; do
+        [[ -d "$parent" && ! -L "$parent" && "$(stat -c '%U' "$parent")" == root ]] || die 'unsafe relay parent'
+        [[ $(( 8#$(stat -c '%a' "$parent") & 8#022 )) -eq 0 ]] || die 'writable relay parent'
+      done
+      [[ -f "$relay" && ! -L "$relay" && "$(stat -c '%U:%G:%a' "$relay")" == root:root:600 ]] || die 'relay custody'
+      [[ "$(sha256sum "$relay" | cut -d' ' -f1)" == "$MIGRATE_RELAY_SHA" ]] || die 'relay source mismatch'
       ( cd "$dir"
         "$PNPM" install --frozen-lockfile
         set -o allexport
         # shellcheck disable=SC1090
         . "$(env_path "$svc")"
         set +o allexport
-        "$PNPM" exec prisma migrate deploy )
+        /usr/bin/python3 -I "$relay" /run "$PNPM" exec prisma migrate deploy )
       ;;
     compose-run-prisma)
       compose_env "$svc"; set_compose_argv "$svc"
