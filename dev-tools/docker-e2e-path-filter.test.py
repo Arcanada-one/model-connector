@@ -137,7 +137,7 @@ class WorkflowContract(unittest.TestCase):
         deploy = re.search(r"(?ms)^  deploy:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", WORKFLOW_TEXT)
         self.assertIsNotNone(deploy)
         deploy_text = deploy.group(1)
-        self.assertIn("needs: lint-and-test", deploy_text)
+        self.assertIn("needs: [lint-and-test, broker-contract]", deploy_text)
         self.assertIn("if: github.ref == 'refs/heads/main' && github.event_name == 'push'", deploy_text)
         self.assertIn("group: deploy-model-connector", deploy_text)
         self.assertIn("cancel-in-progress: false", deploy_text)

@@ -30,64 +30,13 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && fromJSON('["deploy-gate"]') || fromJSON('["self-hosted","Linux","X64","arcana-ci-general-host"]') }}
     outputs:
       docker_e2e_required: ${{ steps.docker_e2e_filter.outputs.required }}
-      deploy_changed: ${{ steps.deploy_filter.outputs.changed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      # C293: gate deploy on the parallel broker-contract job only when deploy/**
-      # changes. The Actions push payload has no added/modified/removed lists, so the
-      # pushed range before..GITHUB_SHA is compared. Anything unknown answers true.
-      - name: Qualify deploy/** changes
-        id: deploy_filter
-        continue-on-error: true
-        run: |
-          PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY'
-          import json, os, re, subprocess
-          from pathlib import Path
-
-          def git(*args):
-              return subprocess.run(
-                  ["git", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL, timeout=45,
-                  env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-              ).returncode
-
-          changed = True
-          reason = "fail_open"
-          try:
-              if os.environ.get("GITHUB_EVENT_NAME") == "push":
-                  event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-                  before, after = event.get("before"), os.environ.get("GITHUB_SHA")
-                  if all(isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s) and s.strip("0") for s in (before, after)):
-                      # The checkout is shallow: the previous tip has to be fetched.
-                      if git("cat-file", "-e", before + "^{commit}") != 0:
-                          git("fetch", "--no-tags", "--quiet", "--depth=1", "origin", before)
-                      code = git("diff", "--quiet", "--no-renames", "--no-ext-diff", before, after, "--", "deploy")
-                      if code == 0:
-                          changed, reason = False, "no_deploy_path_changes"
-                      elif code == 1:
-                          reason = "deploy_path_changed"
-                      else:
-                          reason = "compare_failed_fail_open"
-                  else:
-                      reason = "no_comparable_range_fail_open"
-              else:
-                  reason = "non_push_event"
-          except Exception:
-              changed = True
-              reason = "parse_error_fail_open"
-
-          out = os.environ.get("GITHUB_OUTPUT", "")
-          if out:
-              with open(out, "a", encoding="utf-8") as fh:
-                  fh.write(f"changed={'true' if changed else 'false'}\n")
-          print(json.dumps({"deploy_changed": changed, "reason": reason}, sort_keys=True))
-          PY
-
-      - name: Deploy path filter controls
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -B dev-tools/deploy-path-filter.test.py
+      - name: Deploy job controls
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B dev-tools/deploy-job.test.py
 
       # The Docker context uses COPY . . and .dockerignore is the authoritative
       # input boundary. A failed or incomplete path qualification fails open:
@@ -228,8 +177,8 @@ jobs:
           node --test "${node_specs[@]}"
 
   broker-contract:
-    # C293: split the ~111s broker-contract suite out of lint-and-test so it runs
-    # in parallel on every push/PR without blocking deploy unless deploy/** changes.
+    # C293: the ~111s broker-contract suite runs beside lint-and-test on every push/PR.
+    # Every deploy waits for both (card fdc46f41).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # B1 T2-A (DEVIL-Arcana 13236): public repo, so not the private arcana-prd runners.
     runs-on: [self-hosted, Linux, X64, arcana-ci-general-host]
@@ -487,8 +436,9 @@ jobs:
           printf 'published image verification: PASS\n'
 
   deploy:
-    needs: lint-and-test
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.lint-and-test.outputs.deploy_changed == 'false'
+    # One job for every push to main. No status function in `if`: a red need must keep it from running.
+    needs: [lint-and-test, broker-contract]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     # INFRA-0417 / SEC-0063. This job used to be an `appleboy/ssh-action` step
     # holding an SSH private key, connecting to a host named by the DEPLOY_HOST
     # secret, and executing forty lines of deploy logic inlined into a YAML
@@ -511,6 +461,8 @@ jobs:
     concurrency:
       group: deploy-model-connector
       cancel-in-progress: false
+      # Without this a newer waiting deploy is cancelled by any later one, also by an older commit's.
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -521,7 +473,29 @@ jobs:
         run: scripts/ci/runner-broker-preflight.sh
         env: { BROKER_PREFLIGHT_BIN: /usr/local/sbin/arcanada-compose-broker }
 
+      # Runs of two pushes can reach this job in either order, so only the commit that is
+      # still the tip of main is deployed. Another commit ends green and does nothing: the
+      # run of the tip deploys. A tip that cannot be read stops the job.
+      - name: Deploy only the current tip of main
+        id: tip
+        run: |
+          set -euo pipefail
+          stop() { echo "::error::DEPLOY_STOPPED: the tip of main cannot be read, nothing deployed"; exit 1; }
+          answer="$(GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main)" || stop
+          [[ "$answer" =~ ^[0-9a-f]{40}[[:space:]]refs/heads/main$ ]] || stop
+          tip="${answer:0:40}"
+          if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+            echo "DEPLOY_TIP_CONFIRMED commit=$GITHUB_SHA"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            line="DEPLOY_SKIPPED_NOT_TIP commit=$GITHUB_SHA tip=$tip: nothing deployed by this run"
+            echo "::warning title=not deployed::$line"
+            echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Sync broker checkout to this commit
+        if: steps.tip.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -530,40 +504,9 @@ jobs:
             sudo -n /usr/local/sbin/arcanada-compose-broker model-connector sync "$GITHUB_SHA"
 
       - name: Deploy (build, migrate, assert)
+        if: steps.tip.outputs.current == 'true'
         run: sudo -n /usr/local/sbin/arcanada-compose-broker model-connector run-deploy
 
       - name: Status snapshot
-        run: sudo -n /usr/local/sbin/arcanada-compose-broker model-connector ps
-
-  deploy-broker-gated:
-    # C293: runs instead of `deploy` when deploy/** changed (or deploy_filter failed open),
-    # gating production rollout on the parallel `broker-contract` suite.
-    needs: [lint-and-test, broker-contract]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.lint-and-test.outputs.deploy_changed != 'false'
-    runs-on: [self-hosted, linux, arcana-prd-host]
-    concurrency:
-      group: deploy-model-connector
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/ci
-
-      - name: Runner broker preflight (A2-457)
-        run: scripts/ci/runner-broker-preflight.sh
-        env: { BROKER_PREFLIGHT_BIN: /usr/local/sbin/arcanada-compose-broker }
-
-      - name: Sync broker checkout to this commit
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$GH_TOKEN" |
-            sudo -n /usr/local/sbin/arcanada-compose-broker model-connector sync "$GITHUB_SHA"
-
-      - name: Deploy (build, migrate, assert)
-        run: sudo -n /usr/local/sbin/arcanada-compose-broker model-connector run-deploy
-
-      - name: Status snapshot
+        if: steps.tip.outputs.current == 'true'
         run: sudo -n /usr/local/sbin/arcanada-compose-broker model-connector ps
