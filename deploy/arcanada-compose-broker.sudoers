@@ -2,7 +2,6 @@
 # The broker validates its own arguments: the service must be in a compiled-in
 # allowlist and the sha must already be reachable from origin/main. Widening this
 # line, or adding a second entry, re-opens the escalation this exists to close.
-ci-runner ALL=(root) NOPASSWD: /usr/local/sbin/arcanada-compose-broker
 # INFRA-0417: on arcana-prd the deploy runner is a SEPARATE account. That host
 # carries six runners under one `ci-runner`, two of which (arcana-prd-general,
 # arcana-prd-db) advertise the `docker` label and accept jobs with `services:`
