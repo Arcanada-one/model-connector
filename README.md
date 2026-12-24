@@ -16,7 +16,7 @@ Streaming is not implemented in this increment.
 
 Unified API server for AI CLI agents and cloud model providers. Send prompts to Claude Code, Cursor, Gemini CLI (and more) through a single HTTP endpoint.
 
-> **One human life matters** — Arcanada Ecosystem
+> **One human life matters** — Laboratory of Autonomous Systems and Technologies (LAST), Arcanada
 
 ## What It Does
 
@@ -421,7 +421,7 @@ body and the request is dispatched to the provider — and charged — **exactly
 every repeat returns the stored response.
 
 ```bash
-curl -X POST http://100.90.7.20:3900/execute \
+curl -X POST http://<internal-host>:3900/execute \
   -H 'Authorization: Bearer <MODEL_CONNECTOR_API_KEY>' \
   -H 'Idempotency-Key: 5c8f1e7a-order-4821-retry' \
   -H 'Content-Type: application/json' \
@@ -492,7 +492,7 @@ VALUES (
 **Шаг 4. Использовать** в `.env` вашего проекта:
 
 ```env
-MC_URL=http://100.90.7.20:3900
+MC_URL=http://<internal-host>:3900
 MC_API_KEY=<MODEL_CONNECTOR_API_KEY>
 ```
 
@@ -696,9 +696,9 @@ pnpm db:push      # Push schema to database
 
 ### Подключение
 
-| Параметр | Из интернета | Из Tailscale (серверы экосистемы) |
+| Параметр | Из интернета | Из Tailscale (серверы лаборатории) |
 |----------|-------------|----------------------------------|
-| **URL** | `https://connector.arcanada.ai` | `http://100.90.7.20:3900` |
+| **URL** | `https://connector.arcanada.ai` | `http://<internal-host>:3900` |
 | **Протокол** | HTTPS (Cloudflare → nginx → :3900) | HTTP напрямую (без прокси) |
 | **Auth** | `Authorization: Bearer <API_KEY>` | `Authorization: Bearer <API_KEY>` |
 | **Таймаут Cloudflare** | ~100s (HTTP 524 при превышении) | нет ограничения |
@@ -735,8 +735,8 @@ curl -X POST https://connector.arcanada.ai/connectors/openrouter/execute \
     "extra": {"temperature": 0, "max_tokens": 10}
   }'
 
-# С сервера экосистемы (Tailscale, без Cloudflare):
-curl -X POST http://100.90.7.20:3900/connectors/openrouter/execute \
+# С сервера лаборатории (Tailscale, без Cloudflare):
+curl -X POST http://<internal-host>:3900/connectors/openrouter/execute \
   -H "Authorization: Bearer $MC_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"prompt": "Hello", "model": "meta-llama/llama-4-maverick"}'
@@ -746,7 +746,7 @@ curl -X POST http://100.90.7.20:3900/connectors/openrouter/execute \
 
 ```typescript
 // .env: MC_API_KEY=your-key
-// С сервера экосистемы используйте http://100.90.7.20:3900
+// С сервера лаборатории используйте http://<internal-host>:3900
 const MC_URL = process.env.MC_URL || 'https://connector.arcanada.ai';
 const MC_KEY = process.env.MC_API_KEY;
 
@@ -776,7 +776,7 @@ async function askLLM(prompt: string, model?: string): Promise<string> {
 ```python
 import os, httpx
 
-# С сервера экосистемы используйте http://100.90.7.20:3900
+# С сервера лаборатории используйте http://<internal-host>:3900
 MC_URL = os.environ.get("MC_URL", "https://connector.arcanada.ai")
 MC_KEY = os.environ["MC_API_KEY"]
 
@@ -948,6 +948,12 @@ Live smoke (2026-04-27 → 2026-04-29):
 | groq | `llama-3.3-70b-versatile` | ~0.74s | free tier, json_object verified |
 | grok | `grok-4-fast` | ~0.5–2s | json_schema strict supported |
 
+## About
+
+Model Connector is a project of the Arcanada Laboratory: <https://arcanada.ai/en/>. Contact: mail@arcanada.ai.
+
+Status: Live, as shown on the [project page](https://arcanada.ai/en/ecosystem/model-connector).
+
 ## License
 
 MIT
@@ -956,4 +962,4 @@ MIT
 
 - **Live:** https://connector.arcanada.ai
 - **GitHub:** https://github.com/Arcanada-one/model-connector
-- **Ecosystem:** https://arcanada.ai
+- **Laboratory:** https://arcanada.ai/en/
