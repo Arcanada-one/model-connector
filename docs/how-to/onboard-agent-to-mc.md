@@ -151,7 +151,7 @@ that the consumer's token, env, and deploy path are wired.
 ## 6. Read-only showcase keys (CONN-1674)
 
 Not every consumer is an _agent that executes_. A **showcase key** backs a
-PUBLIC read-only surface — the arcanada.ai ecosystem page renders the full model
+PUBLIC read-only surface — the project catalogue page of arcanada.ai renders the full model
 catalog by fetching `GET /connectors/catalog` (no `?free=true` — it asks for
 **everything**) with the `arcanada-landing-catalog` key. Such a key never calls
 `/execute`, so widening its visibility grants no execution rights; conversely,
@@ -183,7 +183,7 @@ be checked against what each key is _for_ before it ships:
 
 | Key                        | Purpose                                                                               | Policy                                                                                  | Expected visibility                                                     |
 | -------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `arcanada-landing-catalog` | **Read-only showcase** — public ecosystem catalog page (arcanada.ai). Never executes. | unrestricted (`{"policyVersion":1}`), in `SHOWCASE_KEY_IDS`                             | **Full catalog** (all providers, all tiers). Any narrowing is a defect. |
+| `arcanada-landing-catalog` | **Read-only showcase** — public project catalog page (arcanada.ai). Never executes. | unrestricted (`{"policyVersion":1}`), in `SHOWCASE_KEY_IDS`                             | **Full catalog** (all providers, all tiers). Any narrowing is a defect. |
 | `Email Agent`              | Email Agent free-model pool; own OpenRouter key                                       | `providers:["openrouter","groq"]`, `models.mode:"free-only"`, `providerKeys.openrouter` | Free models of openrouter + groq (gemini deliberately excluded)         |
 | Verdicus (user-facing)     | Billed product                                                                        | Out of scope for free-only — explicit `list` or deliberately unrestricted, **recorded** | Per its recorded policy                                                 |
 

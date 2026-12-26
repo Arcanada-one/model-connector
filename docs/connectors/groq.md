@@ -90,7 +90,7 @@ curl -X POST https://connector.arcanada.ai/connectors/groq/execute \
 - 7 200 requests / day
 - Rate-limit per minute varies per model (see Groq console)
 
-Sufficient for almost any Arcanada-scale ecosystem workload. Treat as default for cheap NLU.
+Sufficient for almost any workload of the laboratory. Treat as default for cheap NLU.
 
 ## Error Classification
 
@@ -100,7 +100,7 @@ Sufficient for almost any Arcanada-scale ecosystem workload. Treat as default fo
 
 ## When to Use
 
-- ✅ High-throughput classification, NLU, parsing — fastest free option in ecosystem.
+- ✅ High-throughput classification, NLU, parsing — fastest free option in the laboratory.
 - ✅ Structured output for Graphiti / Cognee / LangChain pipelines.
 - ✅ Llama / Qwen / OpenAI OSS access without per-token charges.
 - ❌ Anthropic Claude → use `openrouter` or `claude-code`.

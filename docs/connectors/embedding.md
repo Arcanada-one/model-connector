@@ -67,7 +67,7 @@ Returns all three vector representations — used by Scrutator hybrid search.
 
 ## When to Use
 
-- ✅ **Default for any embedding workload** in the ecosystem.
+- ✅ **Default for any embedding workload** in the laboratory.
 - ✅ Scrutator chunk indexing, similarity search, RAG pipelines.
 - ✅ LTM (Long Term Memory) embedding generation.
 - ❌ Text generation — use any LLM connector.
