@@ -70,6 +70,16 @@ describe('SpeechMetricsService', () => {
     expect(await counterValue(service, 'tts', '2xx')).toBe(1);
   });
 
+  it('counter increments with status_class=1xx on 100 response', async () => {
+    service.observe({ endpoint: 'tts', statusCode: 100, latencyMs: 20 });
+    expect(await counterValue(service, 'tts', '1xx')).toBe(1);
+  });
+
+  it('counter increments with status_class=3xx on 302 response', async () => {
+    service.observe({ endpoint: 'stt', statusCode: 302, latencyMs: 40 });
+    expect(await counterValue(service, 'stt', '3xx')).toBe(1);
+  });
+
   it('counter increments with status_class=4xx on 413 response', async () => {
     service.observe({ endpoint: 'stt', statusCode: 413, latencyMs: 50 });
     expect(await counterValue(service, 'stt', '4xx')).toBe(1);
