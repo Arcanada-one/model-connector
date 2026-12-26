@@ -2,8 +2,8 @@
 #
 # Mirrors the Control/Support guard shape: workflow_dispatch binds an exact
 # main CI publication (release_sha + image_digest + ci_run_id) to
-# published-image.json, then re-pulls the registry artifact as a post-state
-# check. It does NOT cut over production.
+# published-image.json. It does NOT cut over production.
+# NOT_MEASURED: image build, image publication and check of the published image do not run in CI; no suitable runner for this repository.
 #
 # Production still deploys on push to main via ci.yml → arcanada-compose-broker
 # sync+run-deploy (build-on-host). Host broker REGISTRY_AUTH / digest cutover
@@ -31,7 +31,6 @@ on:
 permissions:
   actions: read
   contents: read
-  packages: read
 
 concurrency:
   group: deploy-model-connector-digest-identity
@@ -85,42 +84,4 @@ jobs:
             '.release_sha == $release and .image_digest == $digest' \
             ci-publication/published-image.json >/dev/null
 
-  publication-post-state:
-    needs: [guard]
-    runs-on: [self-hosted, Linux, ci-general]
-    timeout-minutes: 30
-    steps:
-      - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Re-pull published digest and assert release labels
-        timeout-minutes: 10
-        env:
-          RELEASE_SHA: ${{ inputs.release_sha }}
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
-        run: |
-          set -euo pipefail
-          [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          image="ghcr.io/arcanada-one/model-connector@${IMAGE_DIGEST}"
-          docker pull "${image}"
-          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${image}")" = "${RELEASE_SHA}"
-          test "$(docker image inspect --format '{{ index .Config.Labels "io.arcanada.release_sha" }}' "${image}")" = "${RELEASE_SHA}"
-          jq -n --arg release "${RELEASE_SHA}" --arg digest "${IMAGE_DIGEST}" \
-            '{schema_version: 1, release_sha: $release, image_digest: $digest, post_state: "publication_pull_ok"}' \
-            > digest-post-state.json
-          {
-            printf 'digest_identity_guard=PASS\n'
-            printf 'publication_post_state=PASS\n'
-            printf 'production_cutover=NOT_RUN (host broker digest path not installed)\n'
-            printf 'image=%s\n' "${image}"
-          } >> "${GITHUB_STEP_SUMMARY}"
-      - name: Upload digest post-state receipt
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: model-connector-digest-post-state-${{ inputs.release_sha }}
-          path: digest-post-state.json
-          if-no-files-found: error
-          retention-days: 7
+  # NOT_MEASURED: image build, image publication and check of the published image do not run in CI; no suitable runner for this repository.

@@ -16,6 +16,8 @@ EXPECTED_DOCKERIGNORE = (
     "node_modules",
     "dist",
     ".env",
+    ".env.*",
+    "**/.env*",
     ".git",
     "coverage",
     "*.md",
@@ -56,7 +58,11 @@ def context_ignored(path: str, patterns: tuple[str, ...]) -> bool:
             return True
     if path in patterns and path.startswith("dev-tools/"):
         return True
-    return ".env" in patterns and path == ".env"
+    if ".env" in patterns and path == ".env":
+        return True
+    if ".env.*" in patterns and path.startswith(".env."):
+        return True
+    return "**/.env*" in patterns and bool(parts) and parts[-1].startswith(".env")
 
 
 def decide(event_name: str, event: dict, repository: str, paths: list[str] | None,

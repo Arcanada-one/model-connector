@@ -78,13 +78,26 @@ class DecisionMatrix(unittest.TestCase):
         self.assertTrue(FILTER.decide("pull_request", EVENT, REPO, [], IGNORE)[0])
         self.assertTrue(FILTER.decide("workflow_dispatch", EVENT, REPO, ["README.md"], IGNORE)[0])
 
-    def test_only_root_env_and_known_ignored_paths_are_skipped(self):
-        self.assertTrue(FILTER.context_ignored(".env", IGNORE))
-        self.assertFalse(FILTER.context_ignored("nested/.env", IGNORE))
-        self.assertFalse(FILTER.context_ignored("src/.env.schema", IGNORE))
+    def test_dotenv_and_known_ignored_paths_are_skipped(self):
+        for env_path in (".env", ".env.local", ".env.integration", "nested/.env", "src/.env.schema"):
+            with self.subTest(env_path=env_path):
+                self.assertTrue(FILTER.context_ignored(env_path, IGNORE))
+        self.assertFalse(FILTER.context_ignored("src/env.schema.ts", IGNORE))
         self.assertTrue(FILTER.context_ignored(".github/workflows/other.yml", IGNORE))
         self.assertTrue(FILTER.decide("pull_request", EVENT, REPO,
                                      [".github/workflows/ci.yml"], IGNORE)[0])
+
+    def test_dockerignore_excludes_all_dotenv_files(self):
+        lines = [
+            line.strip()
+            for line in (ROOT / ".dockerignore").read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertIn(".env", lines)
+        self.assertIn(".env.*", lines)
+        self.assertIn("**/.env*", lines)
+        self.assertNotIn("!.env.example", lines)
+        self.assertIsNotNone(IGNORE)
 
     def test_unrelated_workflow_change_skips_docker_e2e(self):
         self.assertFalse(FILTER.decide("pull_request", EVENT, REPO,
@@ -122,15 +135,6 @@ class WorkflowContract(unittest.TestCase):
         self.assertRegex(WORKFLOW_TEXT, r"(?m)^on:\n  push:\n    branches: \[main\]\n  pull_request:\n    branches: \[main\]$")
         self.assertNotRegex(WORKFLOW_TEXT, r"(?m)^    paths:")
 
-    def test_selector_is_fail_open_and_only_controls_docker_job(self):
-        self.assertIn("docker_e2e_required: ${{ steps.docker_e2e_filter.outputs.required }}", WORKFLOW_TEXT)
-        self.assertIn("id: docker_e2e_filter\n        continue-on-error: true\n        run: python3 -B dev-tools/docker-e2e-path-filter.py", WORKFLOW_TEXT)
-        self.assertIn(
-            "if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (needs.lint-and-test.outputs.docker_e2e_required != 'false')",
-            WORKFLOW_TEXT,
-        )
-        self.assertRegex(WORKFLOW_TEXT, r"(?ms)^  docker-e2e:\n.*?^    runs-on: \[self-hosted, Linux, ci-general\]$")
-
     def test_pr_supersession_and_deploy_serialization_are_preserved(self):
         self.assertIn("group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}", WORKFLOW_TEXT)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", WORKFLOW_TEXT)
@@ -142,13 +146,12 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("group: deploy-model-connector", deploy_text)
         self.assertIn("cancel-in-progress: false", deploy_text)
 
-    def test_e2e_image_builds_remain_present(self):
-        docker_job = re.search(r"(?ms)^  docker-e2e:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", WORKFLOW_TEXT)
-        self.assertIsNotNone(docker_job)
-        docker_text = docker_job.group(1)
-        self.assertIn("docker buildx build --target build --load", docker_text)
-        self.assertIn("docker buildx build --load --build-arg MC_BUILD_SHA", docker_text)
-        self.assertIn("name: Database tests of this job", docker_text)
+    def test_docker_jobs_removed_with_not_measured(self):
+        for job_name in ("docker-e2e", "publish-image", "verify-published-image"):
+            self.assertNotRegex(WORKFLOW_TEXT, rf"(?m)^  {job_name}:$")
+        self.assertNotRegex(WORKFLOW_TEXT, r"(?m)^    runs-on:.*(?<![\w-])ci-general(?![\w-])")
+        self.assertNotIn("docker_e2e_required:", WORKFLOW_TEXT)
+        self.assertIn("NOT_MEASURED", WORKFLOW_TEXT)
 
 
 if __name__ == "__main__":

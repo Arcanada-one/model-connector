@@ -101,10 +101,10 @@ class PackagingContracts(unittest.TestCase):
         self.assertIn('COPY deploy/bench-account-receiving.py deploy/bench-monetary-v2.disabled.json deploy/bench-receiving-package.py /app/deploy/', production)
         self.assertNotIn('COPY deploy/ /app/deploy', production)
         self.assertIn('chmod 0555 /app/deploy && chmod 0444 /app/deploy/*', production)
+        self.assertIn('bench-receiving-package.py seal', production)
         workflow = (repo / '.github/workflows/ci.yml').read_text()
-        self.assertIn('--build-arg MC_BUILD_SHA="$GITHUB_SHA"', workflow)
-        self.assertIn('--network=none --read-only --entrypoint python3', workflow)
-        self.assertIn('/app/deploy/bench-receiving-package.py verify "$GITHUB_SHA"', workflow)
+        self.assertNotIn('\n  docker-e2e:\n', workflow)
+        self.assertIn('NOT_MEASURED', workflow)
 
 
 if __name__ == '__main__':
